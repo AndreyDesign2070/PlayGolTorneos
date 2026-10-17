@@ -338,13 +338,18 @@ export default function App() {
   // Manual Llaves / Brackets creation state
   const [showAddManualLlaveModal, setShowAddManualLlaveModal] = useState(false);
   const [manualLlaveState, setManualLlaveState] = useState({
-    phaseName: 'Segunda Fase',
+    phaseName: 'Octavos de Final',
     teamAId: '',
     teamBId: '',
     scoreA: '',
     scoreB: '',
     played: false
   });
+
+  // Formato Suizo (14 Equipos - 2 Grupos de 7) state
+  const [showFormatoSuizoModal, setShowFormatoSuizoModal] = useState(false);
+  const [formatoSuizoReplaceExisting, setFormatoSuizoReplaceExisting] = useState(false);
+  const [llaveStageFilter, setLlaveStageFilter] = useState<string>('ALL');
 
   const showConfirm = (
     title: string,
@@ -371,6 +376,23 @@ export default function App() {
   const [activeCloudNotif, setActiveCloudNotif] = useState<AppNotification | null>(null);
   const previousNotifIdsRef = useRef<Set<string>>(new Set());
   const isFirstNotifLoadRef = useRef(true);
+
+  // Authoritative latest state refs to prevent Stale Closures and race condition writes
+  const latestTeamsRef = useRef<Team[]>(teams);
+  const latestTournamentsRef = useRef<Tournament[]>(tournaments);
+  const latestMatchesRef = useRef<Match[]>(matches);
+
+  useEffect(() => {
+    latestTeamsRef.current = teams;
+  }, [teams]);
+
+  useEffect(() => {
+    latestTournamentsRef.current = tournaments;
+  }, [tournaments]);
+
+  useEffect(() => {
+    latestMatchesRef.current = matches;
+  }, [matches]);
   const [showNotificationsModal, setShowNotificationsModal] = useState(false);
   const [showInstallModal, setShowInstallModal] = useState(false);
   const [showNotifDropdown, setShowNotifDropdown] = useState(false);
@@ -566,15 +588,23 @@ export default function App() {
         setMatches(prevMatches => {
           let mergedMatches: Match[];
           if (source === 'firestore') {
-            mergedMatches = incoming.matches;
+            const incomingIds = new Set(incoming.matches.map((m: Match) => m.id));
+            const pendingLocalMatches = prevMatches.filter(m => !incomingIds.has(m.id) && (m.id.startsWith('m-') || m.id.startsWith('match-')));
+            mergedMatches = [...incoming.matches, ...pendingLocalMatches];
           } else {
             // Non-destructive merge: preserve updated match scores
             const map = new Map<string, Match>(prevMatches.map(m => [m.id, m]));
             incoming.matches.forEach((inMatch: Match) => {
-              map.set(inMatch.id, inMatch);
+              const existing = map.get(inMatch.id);
+              if (existing && existing.played && !inMatch.played) {
+                map.set(inMatch.id, existing);
+              } else {
+                map.set(inMatch.id, inMatch);
+              }
             });
             mergedMatches = Array.from(map.values());
           }
+          latestMatchesRef.current = mergedMatches;
           try {
             localStorage.setItem('playgol_matches_cache', JSON.stringify(mergedMatches));
           } catch {}
@@ -857,19 +887,73 @@ export default function App() {
     const tourLlaves = currentMatches.filter(m => m.tournamentId === currentTourId && m.isLlave === true);
     if (tourLlaves.length === 0) return currentMatches;
 
+    let updatedMatches = [...currentMatches];
+    let changed = false;
+
+    // 0. Auto-sync unplayed bracket matches if group standings have changed
+    tourLlaves.forEach(m => {
+      if (!m.played && (m.sourceA || m.sourceB)) {
+        let newA = m.teamAId;
+        let newB = m.teamBId;
+        if (m.sourceA) {
+          const resA = resolveBracketSource(currentTourId, m.sourceA);
+          if (resA.teamId && resA.teamId !== m.teamAId) {
+            newA = resA.teamId;
+            changed = true;
+          }
+        }
+        if (m.sourceB) {
+          const resB = resolveBracketSource(currentTourId, m.sourceB);
+          if (resB.teamId && resB.teamId !== m.teamBId) {
+            newB = resB.teamId;
+            changed = true;
+          }
+        }
+        if (newA !== m.teamAId || newB !== m.teamBId) {
+          updatedMatches = updatedMatches.map(um => um.id === m.id ? { ...um, teamAId: newA, teamBId: newB } : um);
+        }
+      }
+    });
+
+    // 1. Advance Formato Suizo Cruces Clasificatorios -> Cuartos de Final
+    const crucesMatches = tourLlaves.filter(m =>
+      (m.round && (m.round.includes('Cruces Clasificatorios') || m.round.includes('Suizo'))) ||
+      m.sourceA === 'A_3' || m.sourceA === 'A_4' || m.sourceA === 'B_3' || m.sourceA === 'B_4'
+    );
+
+    crucesMatches.forEach((cruce, cIdx) => {
+      if (cruce.played && cruce.scoreA !== null && cruce.scoreB !== null) {
+        let winnerId = '';
+        if (cruce.scoreA > cruce.scoreB) winnerId = cruce.teamAId;
+        else if (cruce.scoreB > cruce.scoreA) winnerId = cruce.teamBId;
+        else if ((cruce.penaltiesA ?? 0) > (cruce.penaltiesB ?? 0)) winnerId = cruce.teamAId;
+        else if ((cruce.penaltiesB ?? 0) > (cruce.penaltiesA ?? 0)) winnerId = cruce.teamBId;
+
+        if (winnerId) {
+          const cruceNum = cruce.sourceA === 'A_3' ? 1 : cruce.sourceA === 'A_4' ? 2 : cruce.sourceA === 'B_3' ? 3 : cruce.sourceA === 'B_4' ? 4 : (cIdx + 1);
+          updatedMatches = updatedMatches.map(m => {
+            if (m.tournamentId === currentTourId && m.isLlave && m.round.toLowerCase().includes('cuartos') && !m.played) {
+              if (m.sourceB === `WINNER_SUIZO_${cruceNum}` && m.teamBId !== winnerId) {
+                changed = true;
+                return { ...m, teamBId: winnerId };
+              }
+            }
+            return m;
+          });
+        }
+      }
+    });
+
     const llavesByRound: Record<string, Match[]> = {};
     tourLlaves.forEach(m => {
       if (!llavesByRound[m.round]) llavesByRound[m.round] = [];
       llavesByRound[m.round].push(m);
     });
 
-    let updatedMatches = [...currentMatches];
-    let changed = false;
-
     for (const [roundName, roundMatches] of Object.entries(llavesByRound)) {
       const totalMatches = roundMatches.length;
       // We only advance standard knockout powers of 2 (1, 2, 4, 8, 16)
-      if (totalMatches < 2 || (totalMatches & (totalMatches - 1)) !== 0) {
+      if (totalMatches < 2 || (totalMatches & (totalMatches - 1)) !== 0 || roundName.includes('Cruces')) {
         continue;
       }
 
@@ -891,7 +975,7 @@ export default function App() {
         const penB = m.penaltiesB ?? 0;
         if (penA > penB) return m.teamAId;
         if (penB > penA) return m.teamBId;
-        return m.teamAId; // fallback
+        return m.teamAId;
       }).filter(Boolean);
 
       if (winners.length !== totalMatches) continue;
@@ -899,12 +983,16 @@ export default function App() {
       const nextMatchesCount = totalMatches / 2;
       let nextRoundName = '';
       if (nextMatchesCount === 4) nextRoundName = 'Cuartos de Final';
-      else if (nextMatchesCount === 2) nextRoundName = 'Semifinales';
-      else if (nextMatchesCount === 1) nextRoundName = 'Final';
+      else if (nextMatchesCount === 2) nextRoundName = 'Semi Final';
+      else if (nextMatchesCount === 1) nextRoundName = 'Gran Final';
       else nextRoundName = `Fase Siguiente (${nextMatchesCount})`;
 
       const existingNextRoundMatches = updatedMatches.filter(
-        m => m.tournamentId === currentTourId && m.isLlave === true && m.round === nextRoundName
+        m => m.tournamentId === currentTourId && m.isLlave === true && (
+          m.round === nextRoundName ||
+          (nextRoundName === 'Semi Final' && (m.round === 'Semifinal' || m.round === 'Semifinales')) ||
+          (nextRoundName === 'Gran Final' && m.round === 'Final')
+        )
       );
 
       if (existingNextRoundMatches.length === nextMatchesCount) {
@@ -949,7 +1037,8 @@ export default function App() {
             scoreB: null,
             played: false,
             round: nextRoundName,
-            isLlave: true
+            isLlave: true,
+            label: `${nextRoundName} - Llave ${i + 1}`
           });
         }
 
@@ -974,21 +1063,28 @@ export default function App() {
     if (isFirestoreSavingRef.current || !pendingFirestorePayloadRef.current) {
       return;
     }
-    const payloadToSave = pendingFirestorePayloadRef.current;
+    const currentPending = pendingFirestorePayloadRef.current || {};
     pendingFirestorePayloadRef.current = null;
     isFirestoreSavingRef.current = true;
+
+    const payloadToSave = {
+      teams: cleanForFirestore(latestTeamsRef.current),
+      tournaments: cleanForFirestore(latestTournamentsRef.current),
+      matches: cleanForFirestore(latestMatchesRef.current),
+      notifications: notifications,
+      updatedAt: Date.now(),
+      ...currentPending
+    };
 
     try {
       await setDoc(doc(db, 'app_state', 'main'), payloadToSave, { merge: true });
     } catch (err: any) {
       console.warn("Firestore queued write notice:", err?.message || err);
-      // If temporary backend backoff/throttle occurs, keep payload to retry safely
       if (!pendingFirestorePayloadRef.current) {
         pendingFirestorePayloadRef.current = payloadToSave;
       }
     } finally {
       isFirestoreSavingRef.current = false;
-      // If further state changes accumulated while save was in progress, execute next sync
       if (pendingFirestorePayloadRef.current) {
         setTimeout(executeQueuedFirestoreSave, 350);
       }
@@ -996,7 +1092,10 @@ export default function App() {
   };
 
   const queueFirestoreSave = (payload: any) => {
-    pendingFirestorePayloadRef.current = payload;
+    pendingFirestorePayloadRef.current = {
+      ...(pendingFirestorePayloadRef.current || {}),
+      ...payload
+    };
     if (firestoreDebounceTimerRef.current) {
       clearTimeout(firestoreDebounceTimerRef.current);
     }
@@ -1034,6 +1133,10 @@ export default function App() {
     setTeams(cleanTeams);
     setTournaments(cleanTournaments);
     setMatches(cleanMatches);
+
+    latestTeamsRef.current = cleanTeams;
+    latestTournamentsRef.current = cleanTournaments;
+    latestMatchesRef.current = cleanMatches;
 
     // Save to local cache immediately to prevent loss on refresh
     try {
@@ -1388,7 +1491,8 @@ export default function App() {
       timestamp: Date.now()
     });
 
-    saveState(teams, updatedTours, [...matches, created]);
+    const baseMatches = latestMatchesRef.current.length > 0 ? latestMatchesRef.current : matches;
+    saveState(teams, updatedTours, [...baseMatches, created]);
     
     // Trigger notification
     const tour = updatedTours.find(t => t.id === selectedTournamentId);
@@ -1799,7 +1903,8 @@ export default function App() {
       }
     }
 
-    saveState(teams, updatedTours, [...matches, created]);
+    const baseMatches = latestMatchesRef.current.length > 0 ? latestMatchesRef.current : matches;
+    saveState(teams, updatedTours, [...baseMatches, created]);
     const tourForLlave = updatedTours.find(t => t.id === selectedTournamentId);
     const teamAName = teams.find(t => t.id === manualLlaveState.teamAId)?.name || 'Equipo A';
     const teamBName = teams.find(t => t.id === manualLlaveState.teamBId)?.name || 'Equipo B';
@@ -1808,7 +1913,7 @@ export default function App() {
     }
     setShowAddManualLlaveModal(false);
     setManualLlaveState({
-      phaseName: 'Segunda Fase',
+      phaseName: 'Octavos de Final',
       teamAId: '',
       teamBId: '',
       scoreA: '',
@@ -1997,6 +2102,83 @@ export default function App() {
       return { teamId: tId, team: t, label: t?.name || 'Equipo Asignado', isQualified: Boolean(t) };
     }
 
+    // Resolves Formato Suizo winners: WINNER_SUIZO_1 to 4
+    if (sourceKey.startsWith('WINNER_SUIZO_')) {
+      const cruceNum = parseInt(sourceKey.replace('WINNER_SUIZO_', ''), 10);
+      const cruceMatches = matches.filter(m => m.tournamentId === tourId && m.isLlave && (
+        (m.label && m.label.includes(`Cruce ${cruceNum}`)) ||
+        m.sourceA === (cruceNum === 1 ? 'A_3' : cruceNum === 2 ? 'A_4' : cruceNum === 3 ? 'B_3' : 'B_4')
+      ));
+      const cruceMatch = cruceMatches[0];
+      if (cruceMatch && cruceMatch.played) {
+        let winningTeamId = '';
+        if ((cruceMatch.scoreA ?? 0) > (cruceMatch.scoreB ?? 0)) winningTeamId = cruceMatch.teamAId;
+        else if ((cruceMatch.scoreB ?? 0) > (cruceMatch.scoreA ?? 0)) winningTeamId = cruceMatch.teamBId;
+        else if ((cruceMatch.penaltiesA ?? 0) > (cruceMatch.penaltiesB ?? 0)) winningTeamId = cruceMatch.teamAId;
+        else if ((cruceMatch.penaltiesB ?? 0) > (cruceMatch.penaltiesA ?? 0)) winningTeamId = cruceMatch.teamBId;
+
+        if (winningTeamId) {
+          const t = teams.find(x => x.id === winningTeamId);
+          return {
+            teamId: winningTeamId,
+            team: t,
+            label: t ? t.name : `Ganador Cruce ${cruceNum}`,
+            stats: 'Clasificado a Cuartos',
+            isQualified: true
+          };
+        }
+      }
+      const cruceLabels: Record<number, string> = {
+        1: 'Ganador Cruce 1 (3°A vs 6°B)',
+        2: 'Ganador Cruce 2 (4°A vs 5°B)',
+        3: 'Ganador Cruce 3 (3°B vs 6°A)',
+        4: 'Ganador Cruce 4 (4°B vs 5°A)'
+      };
+      return {
+        teamId: '',
+        label: cruceLabels[cruceNum] || `Ganador Cruce ${cruceNum}`,
+        stats: 'Por disputar cruce',
+        isQualified: false
+      };
+    }
+
+    // Resolves Winner of any round/match: WINNER_ROUND:roundName:matchIndex
+    if (sourceKey.startsWith('WINNER_ROUND:')) {
+      const parts = sourceKey.split(':');
+      const targetRound = parts[1];
+      const matchIdx = parseInt(parts[2], 10);
+      const roundMatches = matches.filter(m => m.tournamentId === tourId && m.isLlave && (
+        m.round === targetRound ||
+        (targetRound === 'Semi Final' && (m.round === 'Semifinal' || m.round === 'Semifinales')) ||
+        (targetRound === 'Gran Final' && m.round === 'Final')
+      ));
+      const targetMatch = roundMatches[matchIdx];
+      if (targetMatch && targetMatch.played) {
+        let winningTeamId = '';
+        if ((targetMatch.scoreA ?? 0) > (targetMatch.scoreB ?? 0)) winningTeamId = targetMatch.teamAId;
+        else if ((targetMatch.scoreB ?? 0) > (targetMatch.scoreA ?? 0)) winningTeamId = targetMatch.teamBId;
+        else if ((targetMatch.penaltiesA ?? 0) > (targetMatch.penaltiesB ?? 0)) winningTeamId = targetMatch.teamAId;
+        else if ((targetMatch.penaltiesB ?? 0) > (targetMatch.penaltiesA ?? 0)) winningTeamId = targetMatch.teamBId;
+
+        if (winningTeamId) {
+          const t = teams.find(x => x.id === winningTeamId);
+          return {
+            teamId: winningTeamId,
+            team: t,
+            label: t ? t.name : `Ganador Llave ${matchIdx + 1} (${targetRound})`,
+            stats: `Ganador de ${targetRound}`,
+            isQualified: true
+          };
+        }
+      }
+      return {
+        teamId: '',
+        label: `Ganador Llave ${matchIdx + 1} (${targetRound})`,
+        stats: 'Por definir',
+        isQualified: false
+      };
+    }
+
     if (sourceKey.startsWith('LIGA_')) {
       const rank = parseInt(sourceKey.replace('LIGA_', ''), 10);
       const standings = calculateStandings(tourId);
@@ -2009,7 +2191,7 @@ export default function App() {
         team,
         label,
         stats,
-        isQualified: Boolean(row && row.played > 0)
+        isQualified: Boolean(row)
       };
     }
 
@@ -2049,7 +2231,7 @@ export default function App() {
         team,
         label,
         stats,
-        isQualified: Boolean(targetCandidate && targetCandidate.row.played > 0)
+        isQualified: Boolean(targetCandidate)
       };
     }
 
@@ -2061,7 +2243,7 @@ export default function App() {
       const standings = calculateStandings(tourId, group);
       const row = standings[rank - 1];
       const team = row ? teams.find(t => t.id === row.teamId) : undefined;
-      const ordinals = ['1ro', '2do', '3ro', '4to', '5to', '6to', '7mo', '8vo'];
+      const ordinals = ['1ro', '2do', '3ro', '4to', '5to', '6to', '7mo', '8vo', '9no', '10mo', '11vo', '12vo', '13vo', '14vo', '15vo', '16vo'];
       const label = `${ordinals[rank - 1] || `${rank}º`} Grupo ${group}`;
       const stats = row && row.played > 0 
         ? `${row.points} pts (DG: ${row.goalDifference > 0 ? `+${row.goalDifference}` : row.goalDifference})` 
@@ -2072,7 +2254,7 @@ export default function App() {
         team,
         label,
         stats,
-        isQualified: Boolean(row && row.played > 0)
+        isQualified: Boolean(row)
       };
     }
 
@@ -2131,6 +2313,26 @@ export default function App() {
       }
     }
 
+    // Formato Suizo options
+    if (tour.type === 'GRUPOS' && (tour.numGroups || 2) >= 2) {
+      options.push(
+        { value: 'WINNER_SUIZO_1', label: 'Ganador Cruce 1 (3°A vs 6°B)', group: 'Formato Suizo - Ganadores de Cruces' },
+        { value: 'WINNER_SUIZO_2', label: 'Ganador Cruce 2 (4°A vs 5°B)', group: 'Formato Suizo - Ganadores de Cruces' },
+        { value: 'WINNER_SUIZO_3', label: 'Ganador Cruce 3 (3°B vs 6°A)', group: 'Formato Suizo - Ganadores de Cruces' },
+        { value: 'WINNER_SUIZO_4', label: 'Ganador Cruce 4 (4°B vs 5°A)', group: 'Formato Suizo - Ganadores de Cruces' }
+      );
+    }
+
+    // Ganadores de Rondas Previas
+    options.push(
+      { value: 'WINNER_ROUND:Cuartos de Final:0', label: 'Ganador Cuartos Llave 1', group: 'Ganadores de Cuartos de Final' },
+      { value: 'WINNER_ROUND:Cuartos de Final:1', label: 'Ganador Cuartos Llave 2', group: 'Ganadores de Cuartos de Final' },
+      { value: 'WINNER_ROUND:Cuartos de Final:2', label: 'Ganador Cuartos Llave 3', group: 'Ganadores de Cuartos de Final' },
+      { value: 'WINNER_ROUND:Cuartos de Final:3', label: 'Ganador Cuartos Llave 4', group: 'Ganadores de Cuartos de Final' },
+      { value: 'WINNER_ROUND:Semi Final:0', label: 'Ganador Semifinal Llave 1', group: 'Ganadores de Semi Final' },
+      { value: 'WINNER_ROUND:Semi Final:1', label: 'Ganador Semifinal Llave 2', group: 'Ganadores de Semi Final' }
+    );
+
     // Direct club options
     const tourTeams = tour.teams || [];
     tourTeams.forEach(tt => {
@@ -2157,7 +2359,7 @@ export default function App() {
   const getBracketTemplates = (tour: Tournament) => {
     const templates: {
       id: string;
-      category: 'OCTAVOS' | 'FINAL_DIRECTA' | 'SEGUNDA_FASE' | 'CUARTOS' | 'SEMIS';
+      category: 'FORMATO_SUIZO' | 'OCTAVOS' | 'CUARTOS' | 'SEMIS' | 'FINAL_DIRECTA' | 'SEGUNDA_FASE';
       name: string;
       phaseName: string;
       description: string;
@@ -2166,6 +2368,62 @@ export default function App() {
 
     const isGrupos = tour.type === 'GRUPOS';
     const numGroups = tour.numGroups || 2;
+
+    // ==========================================
+    // 0. FORMATO SUIZO (14 EQUIPOS - 2 GRUPOS DE 7)
+    // ==========================================
+    if (isGrupos && numGroups >= 2) {
+      templates.push({
+        id: 'formato_suizo_cruces',
+        category: 'FORMATO_SUIZO',
+        name: 'Formato Suizo: Cruces Clasificatorios 3° al 6° (4 Llaves)',
+        phaseName: 'Cruces Clasificatorios (Formato Suizo)',
+        description: 'Cruces cruzados entre grupos: 3°A vs 6°B, 4°A vs 5°B, 3°B vs 6°A, 4°B vs 5°A. 1° y 2° avanzan directo a Cuartos; 7° eliminado.',
+        rules: [
+          { sourceA: 'A_3', sourceB: 'B_6', customLabel: 'Cruce 1: 3° Grupo A VS 6° Grupo B' },
+          { sourceA: 'A_4', sourceB: 'B_5', customLabel: 'Cruce 2: 4° Grupo A VS 5° Grupo B' },
+          { sourceA: 'B_3', sourceB: 'A_6', customLabel: 'Cruce 3: 3° Grupo B VS 6° Grupo A' },
+          { sourceA: 'B_4', sourceB: 'A_5', customLabel: 'Cruce 4: 4° Grupo B VS 5° Grupo A' }
+        ]
+      });
+
+      templates.push({
+        id: 'formato_suizo_cuartos',
+        category: 'FORMATO_SUIZO',
+        name: 'Formato Suizo: Cuartos de Final (1° y 2° vs Ganadores de Cruces - 4 Llaves)',
+        phaseName: 'Cuartos de Final',
+        description: '1°A vs Ganador Cruce 4 (4°B vs 5°A), 2°B vs Ganador Cruce 1 (3°A vs 6°B), 1°B vs Ganador Cruce 2 (4°A vs 5°B), 2°A vs Ganador Cruce 3 (3°B vs 6°A).',
+        rules: [
+          { sourceA: 'A_1', sourceB: 'WINNER_SUIZO_4', customLabel: 'Cuartos 1: 1° Grupo A VS Ganador Cruce 4 (4°B vs 5°A)' },
+          { sourceA: 'B_2', sourceB: 'WINNER_SUIZO_1', customLabel: 'Cuartos 2: 2° Grupo B VS Ganador Cruce 1 (3°A vs 6°B)' },
+          { sourceA: 'B_1', sourceB: 'WINNER_SUIZO_2', customLabel: 'Cuartos 3: 1° Grupo B VS Ganador Cruce 2 (4°A vs 5°B)' },
+          { sourceA: 'A_2', sourceB: 'WINNER_SUIZO_3', customLabel: 'Cuartos 4: 2° Grupo A VS Ganador Cruce 3 (3°B vs 6°A)' }
+        ]
+      });
+
+      templates.push({
+        id: 'formato_suizo_semis',
+        category: 'FORMATO_SUIZO',
+        name: 'Formato Suizo: Semi Final (Ganadores de Cuartos - 2 Llaves)',
+        phaseName: 'Semi Final',
+        description: 'Ganador Cuartos 1 vs Ganador Cuartos 2, Ganador Cuartos 3 vs Ganador Cuartos 4.',
+        rules: [
+          { sourceA: 'WINNER_ROUND:Cuartos de Final:0', sourceB: 'WINNER_ROUND:Cuartos de Final:1', customLabel: 'Semifinal 1: Ganador Cuartos 1 VS Ganador Cuartos 2' },
+          { sourceA: 'WINNER_ROUND:Cuartos de Final:2', sourceB: 'WINNER_ROUND:Cuartos de Final:3', customLabel: 'Semifinal 2: Ganador Cuartos 3 VS Ganador Cuartos 4' }
+        ]
+      });
+
+      templates.push({
+        id: 'formato_suizo_final',
+        category: 'FORMATO_SUIZO',
+        name: 'Formato Suizo: Gran Final (Por el Título de Campeón)',
+        phaseName: 'Gran Final',
+        description: 'Ganador Semifinal 1 vs Ganador Semifinal 2.',
+        rules: [
+          { sourceA: 'WINNER_ROUND:Semi Final:0', sourceB: 'WINNER_ROUND:Semi Final:1', customLabel: '🏆 GRAN FINAL: Ganador Semifinal 1 VS Ganador Semifinal 2' }
+        ]
+      });
+    }
 
     // ==========================================
     // 1. OCTAVOS DE FINAL (8 LLAVES / 16 EQUIPOS)
@@ -2607,6 +2865,380 @@ export default function App() {
 
     saveState(teams, tournaments, updatedMatches, notifText, currentTour.id);
     setShowBracketBuilderModal(false);
+  };
+
+  // --- FORMATO SUIZO DEDICATED GENERATOR (14 EQUIPOS - 2 GRUPOS DE 7) ---
+  const handleGenerateFormatoSuizo = (mode: 'cruces' | 'full' | 'all') => {
+    if (!currentTour || !checkCanEdit(currentTour.id)) return;
+
+    const baseMatches = latestMatchesRef.current.length > 0 ? latestMatchesRef.current : matches;
+    const newMatches: Match[] = [];
+    const timestamp = Date.now();
+
+    // 1. Cruces Clasificatorios (3° al 6° cruzados entre Grupo A y Grupo B)
+    // Cruce 1: 3A vs 6B
+    // Cruce 2: 4A vs 5B
+    // Cruce 3: 3B vs 6A
+    // Cruce 4: 4B vs 5A
+    const crucesRules = [
+      { sourceA: 'A_3', sourceB: 'B_6', label: 'Cruce 1: 3° Grupo A VS 6° Grupo B' },
+      { sourceA: 'A_4', sourceB: 'B_5', label: 'Cruce 2: 4° Grupo A VS 5° Grupo B' },
+      { sourceA: 'B_3', sourceB: 'A_6', label: 'Cruce 3: 3° Grupo B VS 6° Grupo A' },
+      { sourceA: 'B_4', sourceB: 'A_5', label: 'Cruce 4: 4° Grupo B VS 5° Grupo A' }
+    ];
+
+    crucesRules.forEach((rule, idx) => {
+      const resA = resolveBracketSource(currentTour.id, rule.sourceA);
+      const resB = resolveBracketSource(currentTour.id, rule.sourceB);
+      newMatches.push({
+        id: `m-llave-suizo-cruce-${timestamp}-${idx}`,
+        tournamentId: currentTour.id,
+        teamAId: resA.teamId || '',
+        teamBId: resB.teamId || '',
+        scoreA: null,
+        scoreB: null,
+        played: false,
+        round: 'Cruces Clasificatorios (Formato Suizo)',
+        isLlave: true,
+        label: rule.label,
+        sourceA: rule.sourceA,
+        sourceB: rule.sourceB
+      });
+    });
+
+    // 2. Cuartos de Final (1° y 2° de cada grupo pasan directo y esperan a los 4 ganadores de los cruces)
+    if (mode === 'full' || mode === 'all') {
+      const cuartosRules = [
+        { sourceA: 'A_1', sourceB: 'WINNER_SUIZO_4', label: 'Cuartos 1: 1° Grupo A VS Ganador Cruce 4 (4°B vs 5°A)' },
+        { sourceA: 'B_2', sourceB: 'WINNER_SUIZO_1', label: 'Cuartos 2: 2° Grupo B VS Ganador Cruce 1 (3°A vs 6°B)' },
+        { sourceA: 'B_1', sourceB: 'WINNER_SUIZO_2', label: 'Cuartos 3: 1° Grupo B VS Ganador Cruce 2 (4°A vs 5°B)' },
+        { sourceA: 'A_2', sourceB: 'WINNER_SUIZO_3', label: 'Cuartos 4: 2° Grupo A VS Ganador Cruce 3 (3°B vs 6°A)' }
+      ];
+
+      cuartosRules.forEach((rule, idx) => {
+        const resA = resolveBracketSource(currentTour.id, rule.sourceA);
+        const resB = resolveBracketSource(currentTour.id, rule.sourceB);
+        newMatches.push({
+          id: `m-llave-suizo-cuartos-${timestamp}-${idx}`,
+          tournamentId: currentTour.id,
+          teamAId: resA.teamId || '',
+          teamBId: resB.teamId || '',
+          scoreA: null,
+          scoreB: null,
+          played: false,
+          round: 'Cuartos de Final',
+          isLlave: true,
+          label: rule.label,
+          sourceA: rule.sourceA,
+          sourceB: rule.sourceB
+        });
+      });
+    }
+
+    // 3. Semi Final y Gran Final (if mode === 'all')
+    if (mode === 'all') {
+      const semisRules = [
+        { sourceA: 'WINNER_ROUND:Cuartos de Final:0', sourceB: 'WINNER_ROUND:Cuartos de Final:1', label: 'Semifinal 1: Ganador Cuartos 1 VS Ganador Cuartos 2' },
+        { sourceA: 'WINNER_ROUND:Cuartos de Final:2', sourceB: 'WINNER_ROUND:Cuartos de Final:3', label: 'Semifinal 2: Ganador Cuartos 3 VS Ganador Cuartos 4' }
+      ];
+      semisRules.forEach((rule, idx) => {
+        const resA = resolveBracketSource(currentTour.id, rule.sourceA);
+        const resB = resolveBracketSource(currentTour.id, rule.sourceB);
+        newMatches.push({
+          id: `m-llave-suizo-semis-${timestamp}-${idx}`,
+          tournamentId: currentTour.id,
+          teamAId: resA.teamId || '',
+          teamBId: resB.teamId || '',
+          scoreA: null,
+          scoreB: null,
+          played: false,
+          round: 'Semi Final',
+          isLlave: true,
+          label: rule.label,
+          sourceA: rule.sourceA,
+          sourceB: rule.sourceB
+        });
+      });
+
+      const finalRule = {
+        sourceA: 'WINNER_ROUND:Semi Final:0',
+        sourceB: 'WINNER_ROUND:Semi Final:1',
+        label: '🏆 Gran Final: Ganador Semifinal 1 VS Ganador Semifinal 2'
+      };
+      const resA = resolveBracketSource(currentTour.id, finalRule.sourceA);
+      const resB = resolveBracketSource(currentTour.id, finalRule.sourceB);
+      newMatches.push({
+        id: `m-llave-suizo-final-${timestamp}-0`,
+        tournamentId: currentTour.id,
+        teamAId: resA.teamId || '',
+        teamBId: resB.teamId || '',
+        scoreA: null,
+        scoreB: null,
+        played: false,
+        round: 'Gran Final',
+        isLlave: true,
+        label: finalRule.label,
+        sourceA: finalRule.sourceA,
+        sourceB: finalRule.sourceB
+      });
+    }
+
+    let updatedMatches: Match[];
+    if (formatoSuizoReplaceExisting) {
+      const generatedRounds = new Set(newMatches.map(m => m.round));
+      updatedMatches = [
+        ...baseMatches.filter(m => !(m.tournamentId === currentTour.id && m.isLlave && generatedRounds.has(m.round))),
+        ...newMatches
+      ];
+    } else {
+      updatedMatches = [...baseMatches, ...newMatches];
+    }
+
+    const notifText = `🏆 Formato Suizo generado para "${currentTour.name}": ${newMatches.length} partidos programados`;
+    saveState(teams, tournaments, updatedMatches, notifText, currentTour.id);
+    setShowFormatoSuizoModal(false);
+    setActiveCloudNotif({ id: Date.now(), text: notifText, timestamp: Date.now() });
+  };
+
+  // --- QUICK STAGE GENERATOR (OCTAVOS, CUARTOS, SEMI FINAL, GRAN FINAL) ---
+  const handleQuickGenerateStage = (stageName: 'Octavos de Final' | 'Cuartos de Final' | 'Semi Final' | 'Gran Final') => {
+    if (!currentTour || !checkCanEdit(currentTour.id)) return;
+    const baseMatches = latestMatchesRef.current.length > 0 ? latestMatchesRef.current : matches;
+    const isGrupos = currentTour.type === 'GRUPOS';
+    const numGroups = currentTour.numGroups || 2;
+    const newMatches: Match[] = [];
+    const timestamp = Date.now();
+
+    if (stageName === 'Octavos de Final') {
+      if (isGrupos && numGroups >= 4) {
+        const rules = [
+          { sourceA: 'A_1', sourceB: 'C_4', label: '1ro Grupo A VS 4to Grupo C' },
+          { sourceA: 'A_2', sourceB: 'C_3', label: '2do Grupo A VS 3ro Grupo C' },
+          { sourceA: 'A_3', sourceB: 'C_2', label: '3ro Grupo A VS 2do Grupo C' },
+          { sourceA: 'A_4', sourceB: 'C_1', label: '4to Grupo A VS 1ro Grupo C' },
+          { sourceA: 'B_1', sourceB: 'D_4', label: '1ro Grupo B VS 4to Grupo D' },
+          { sourceA: 'B_2', sourceB: 'D_3', label: '2do Grupo B VS 3ro Grupo D' },
+          { sourceA: 'B_3', sourceB: 'D_2', label: '3ro Grupo B VS 2do Grupo D' },
+          { sourceA: 'B_4', sourceB: 'D_1', label: '4to Grupo B VS 1ro Grupo D' }
+        ];
+        rules.forEach((r, idx) => {
+          const resA = resolveBracketSource(currentTour.id, r.sourceA);
+          const resB = resolveBracketSource(currentTour.id, r.sourceB);
+          newMatches.push({
+            id: `m-octavos-${timestamp}-${idx}`,
+            tournamentId: currentTour.id,
+            teamAId: resA.teamId || '',
+            teamBId: resB.teamId || '',
+            scoreA: null,
+            scoreB: null,
+            played: false,
+            round: 'Octavos de Final',
+            isLlave: true,
+            label: r.label,
+            sourceA: r.sourceA,
+            sourceB: r.sourceB
+          });
+        });
+      } else if (isGrupos && numGroups === 2) {
+        const rules = [
+          { sourceA: 'A_1', sourceB: 'B_8', label: '1ro Grupo A VS 8vo Grupo B' },
+          { sourceA: 'A_2', sourceB: 'B_7', label: '2do Grupo A VS 7mo Grupo B' },
+          { sourceA: 'A_3', sourceB: 'B_6', label: '3ro Grupo A VS 6to Grupo B' },
+          { sourceA: 'A_4', sourceB: 'B_5', label: '4to Grupo A VS 5to Grupo B' },
+          { sourceA: 'B_1', sourceB: 'A_8', label: '1ro Grupo B VS 8vo Grupo A' },
+          { sourceA: 'B_2', sourceB: 'A_7', label: '2do Grupo B VS 7mo Grupo A' },
+          { sourceA: 'B_3', sourceB: 'A_6', label: '3ro Grupo B VS 6to Grupo A' },
+          { sourceA: 'B_4', sourceB: 'A_5', label: '4to Grupo B VS 5to Grupo A' }
+        ];
+        rules.forEach((r, idx) => {
+          const resA = resolveBracketSource(currentTour.id, r.sourceA);
+          const resB = resolveBracketSource(currentTour.id, r.sourceB);
+          newMatches.push({
+            id: `m-octavos-${timestamp}-${idx}`,
+            tournamentId: currentTour.id,
+            teamAId: resA.teamId || '',
+            teamBId: resB.teamId || '',
+            scoreA: null,
+            scoreB: null,
+            played: false,
+            round: 'Octavos de Final',
+            isLlave: true,
+            label: r.label,
+            sourceA: r.sourceA,
+            sourceB: r.sourceB
+          });
+        });
+      } else {
+        for (let i = 1; i <= 8; i++) {
+          const rankA = i;
+          const rankB = 17 - i;
+          const sA = `LIGA_${rankA}`;
+          const sB = `LIGA_${rankB}`;
+          const resA = resolveBracketSource(currentTour.id, sA);
+          const resB = resolveBracketSource(currentTour.id, sB);
+          newMatches.push({
+            id: `m-octavos-${timestamp}-${i}`,
+            tournamentId: currentTour.id,
+            teamAId: resA.teamId || '',
+            teamBId: resB.teamId || '',
+            scoreA: null,
+            scoreB: null,
+            played: false,
+            round: 'Octavos de Final',
+            isLlave: true,
+            label: `${rankA}º Lugar VS ${rankB}º Lugar`,
+            sourceA: sA,
+            sourceB: sB
+          });
+        }
+      }
+    } else if (stageName === 'Cuartos de Final') {
+      if (isGrupos && numGroups >= 4) {
+        const rules = [
+          { sourceA: 'A_1', sourceB: 'B_2', label: '1ro Grupo A VS 2do Grupo B' },
+          { sourceA: 'B_1', sourceB: 'A_2', label: '1ro Grupo B VS 2do Grupo A' },
+          { sourceA: 'C_1', sourceB: 'D_2', label: '1ro Grupo C VS 2do Grupo D' },
+          { sourceA: 'D_1', sourceB: 'C_2', label: '1ro Grupo D VS 2do Grupo C' }
+        ];
+        rules.forEach((r, idx) => {
+          const resA = resolveBracketSource(currentTour.id, r.sourceA);
+          const resB = resolveBracketSource(currentTour.id, r.sourceB);
+          newMatches.push({
+            id: `m-cuartos-${timestamp}-${idx}`,
+            tournamentId: currentTour.id,
+            teamAId: resA.teamId || '',
+            teamBId: resB.teamId || '',
+            scoreA: null,
+            scoreB: null,
+            played: false,
+            round: 'Cuartos de Final',
+            isLlave: true,
+            label: r.label,
+            sourceA: r.sourceA,
+            sourceB: r.sourceB
+          });
+        });
+      } else if (isGrupos && numGroups === 2) {
+        const rules = [
+          { sourceA: 'A_1', sourceB: 'B_4', label: '1ro Grupo A VS 4to Grupo B' },
+          { sourceA: 'A_2', sourceB: 'B_3', label: '2do Grupo A VS 3ro Grupo B' },
+          { sourceA: 'B_1', sourceB: 'A_4', label: '1ro Grupo B VS 4to Grupo A' },
+          { sourceA: 'B_2', sourceB: 'A_3', label: '2do Grupo B VS 3ro Grupo A' }
+        ];
+        rules.forEach((r, idx) => {
+          const resA = resolveBracketSource(currentTour.id, r.sourceA);
+          const resB = resolveBracketSource(currentTour.id, r.sourceB);
+          newMatches.push({
+            id: `m-cuartos-${timestamp}-${idx}`,
+            tournamentId: currentTour.id,
+            teamAId: resA.teamId || '',
+            teamBId: resB.teamId || '',
+            scoreA: null,
+            scoreB: null,
+            played: false,
+            round: 'Cuartos de Final',
+            isLlave: true,
+            label: r.label,
+            sourceA: r.sourceA,
+            sourceB: r.sourceB
+          });
+        });
+      } else {
+        const pairs = [[1, 8], [2, 7], [3, 6], [4, 5]];
+        pairs.forEach(([pA, pB], idx) => {
+          const sA = `LIGA_${pA}`;
+          const sB = `LIGA_${pB}`;
+          const resA = resolveBracketSource(currentTour.id, sA);
+          const resB = resolveBracketSource(currentTour.id, sB);
+          newMatches.push({
+            id: `m-cuartos-${timestamp}-${idx}`,
+            tournamentId: currentTour.id,
+            teamAId: resA.teamId || '',
+            teamBId: resB.teamId || '',
+            scoreA: null,
+            scoreB: null,
+            played: false,
+            round: 'Cuartos de Final',
+            isLlave: true,
+            label: `${pA}º Lugar VS ${pB}º Lugar`,
+            sourceA: sA,
+            sourceB: sB
+          });
+        });
+      }
+    } else if (stageName === 'Semi Final') {
+      if (isGrupos && numGroups >= 2) {
+        const rules = [
+          { sourceA: 'A_1', sourceB: 'B_2', label: '1ro Grupo A VS 2do Grupo B' },
+          { sourceA: 'B_1', sourceB: 'A_2', label: '1ro Grupo B VS 2do Grupo A' }
+        ];
+        rules.forEach((r, idx) => {
+          const resA = resolveBracketSource(currentTour.id, r.sourceA);
+          const resB = resolveBracketSource(currentTour.id, r.sourceB);
+          newMatches.push({
+            id: `m-semis-${timestamp}-${idx}`,
+            tournamentId: currentTour.id,
+            teamAId: resA.teamId || '',
+            teamBId: resB.teamId || '',
+            scoreA: null,
+            scoreB: null,
+            played: false,
+            round: 'Semi Final',
+            isLlave: true,
+            label: r.label,
+            sourceA: r.sourceA,
+            sourceB: r.sourceB
+          });
+        });
+      } else {
+        const rules = [
+          { sourceA: 'LIGA_1', sourceB: 'LIGA_4', label: '1er Lugar VS 4to Lugar' },
+          { sourceA: 'LIGA_2', sourceB: 'LIGA_3', label: '2do Lugar VS 3er Lugar' }
+        ];
+        rules.forEach((r, idx) => {
+          const resA = resolveBracketSource(currentTour.id, r.sourceA);
+          const resB = resolveBracketSource(currentTour.id, r.sourceB);
+          newMatches.push({
+            id: `m-semis-${timestamp}-${idx}`,
+            tournamentId: currentTour.id,
+            teamAId: resA.teamId || '',
+            teamBId: resB.teamId || '',
+            scoreA: null,
+            scoreB: null,
+            played: false,
+            round: 'Semi Final',
+            isLlave: true,
+            label: r.label,
+            sourceA: r.sourceA,
+            sourceB: r.sourceB
+          });
+        });
+      }
+    } else if (stageName === 'Gran Final') {
+      const sourceA = isGrupos ? 'A_1' : 'LIGA_1';
+      const sourceB = isGrupos ? (numGroups >= 2 ? 'B_1' : 'A_2') : 'LIGA_2';
+      const resA = resolveBracketSource(currentTour.id, sourceA);
+      const resB = resolveBracketSource(currentTour.id, sourceB);
+      newMatches.push({
+        id: `m-final-${timestamp}-0`,
+        tournamentId: currentTour.id,
+        teamAId: resA.teamId || '',
+        teamBId: resB.teamId || '',
+        scoreA: null,
+        scoreB: null,
+        played: false,
+        round: 'Gran Final',
+        isLlave: true,
+        label: isGrupos ? '🏆 GRAN FINAL: 1ro Grupo A VS 1ro Grupo B' : '🏆 GRAN FINAL: 1er Lugar VS 2do Lugar',
+        sourceA,
+        sourceB
+      });
+    }
+
+    const updatedMatches = [...baseMatches, ...newMatches];
+    const notifText = `🏆 Nuevos enfrentamientos generados según tabla: ${stageName} (${newMatches.length} partidos)`;
+    saveState(teams, tournaments, updatedMatches, notifText, currentTour.id);
+    setActiveCloudNotif({ id: Date.now(), text: notifText, timestamp: Date.now() });
   };
 
   const handleSyncBracketStandings = (tour: Tournament) => {
@@ -3529,19 +4161,30 @@ export default function App() {
                         </h3>
                       </div>
                       <p className="text-xs text-slate-400 max-w-2xl leading-relaxed">
-                        Arma y personaliza las llaves según las tablas de posiciones (ej. 1ro Grupo A vs 4to Grupo C, 2do A vs 3ro C, etc.) o con cruces directos. Los equipos se resuelven en tiempo real.
+                        Arma y personaliza las llaves según las tablas de posiciones (ej. Octavos, Cuartos, Semi Final, Gran Final) o con el Formato Suizo. Los equipos se resuelven y actualizan automáticamente según la tabla de posiciones.
                       </p>
                     </div>
 
                     {canEditCurrentTour && (
                       <div className="flex flex-wrap items-center gap-2">
+                        {/* FORMATO SUIZO HIGHLIGHTED BUTTON */}
+                        <button
+                          type="button"
+                          onClick={() => setShowFormatoSuizoModal(true)}
+                          className="px-4 py-2.5 bg-gradient-to-r from-amber-500 via-emerald-500 to-green-500 hover:from-amber-400 hover:to-emerald-400 text-slate-950 text-xs font-black rounded-xl flex items-center gap-2 shadow-lg shadow-amber-950/40 transition cursor-pointer transform hover:-translate-y-0.5"
+                          title="Configurar y generar torneo con Formato Suizo (14 Equipos - 2 Grupos de 7)"
+                        >
+                          <Crown className="w-4 h-4 text-slate-950 fill-current" />
+                          <span>🏆 Formato Suizo (14 Equipos)</span>
+                        </button>
+
                         <button
                           type="button"
                           onClick={() => handleOpenBracketBuilder(currentTour)}
-                          className="px-4 py-2.5 bg-gradient-to-r from-emerald-600 to-green-500 hover:from-emerald-500 hover:to-green-400 text-white text-xs font-black rounded-xl flex items-center gap-2 shadow-lg shadow-emerald-950/60 transition cursor-pointer"
+                          className="px-3.5 py-2.5 bg-gradient-to-r from-emerald-600 to-green-500 hover:from-emerald-500 hover:to-green-400 text-white text-xs font-black rounded-xl flex items-center gap-1.5 shadow-lg shadow-emerald-950/60 transition cursor-pointer"
                         >
                           <Wand2 className="w-4 h-4" />
-                          <span>Armar y Configurar Cruces</span>
+                          <span>Armar Cruces</span>
                         </button>
 
                         <button
@@ -3551,14 +4194,14 @@ export default function App() {
                           title="Actualizar equipos en llaves según la tabla de posiciones actual"
                         >
                           <RefreshCw className="w-3.5 h-3.5 text-emerald-400" />
-                          <span className="hidden sm:inline">Sincronizar con Tabla</span>
+                          <span className="hidden sm:inline">Sincronizar Tabla</span>
                         </button>
 
                         <button
                           type="button"
                           onClick={() => {
                             setManualLlaveState({
-                              phaseName: 'Segunda Fase',
+                              phaseName: 'Octavos de Final',
                               teamAId: '',
                               teamBId: '',
                               scoreA: '',
@@ -3570,12 +4213,154 @@ export default function App() {
                           className="px-3 py-2 bg-slate-850 hover:bg-slate-800 text-slate-300 text-xs font-bold rounded-xl border border-slate-750 flex items-center gap-1.5 transition cursor-pointer"
                         >
                           <Plus className="w-3.5 h-3.5 text-emerald-400" />
-                          <span>Llave Individual</span>
+                          <span>+ Cruce Manual</span>
                         </button>
                       </div>
                     )}
                   </div>
+
+                  {/* QUICK STAGE GENERATOR BUTTONS BAR */}
+                  {canEditCurrentTour && (
+                    <div className="mt-5 pt-4 border-t border-emerald-900/30 flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-2">
+                        <Zap className="w-3.5 h-3.5 text-amber-400 animate-pulse" />
+                        <span className="text-[11px] font-black uppercase tracking-wider text-slate-300">
+                          Generar Etapas Automáticas según Tabla:
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleQuickGenerateStage('Octavos de Final')}
+                          className="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-800 hover:border-emerald-500/50 transition cursor-pointer flex items-center gap-1"
+                        >
+                          <span>🏆 Octavos de Final</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleQuickGenerateStage('Cuartos de Final')}
+                          className="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-800 hover:border-emerald-500/50 transition cursor-pointer flex items-center gap-1"
+                        >
+                          <span>🏅 Cuartos de Final</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleQuickGenerateStage('Semi Final')}
+                          className="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-800 hover:border-emerald-500/50 transition cursor-pointer flex items-center gap-1"
+                        >
+                          <span>🎖️ Semi Final</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleQuickGenerateStage('Gran Final')}
+                          className="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-800 hover:border-emerald-500/50 transition cursor-pointer flex items-center gap-1"
+                        >
+                          <span>🥇 Gran Final</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
+
+                {/* STAGES FILTER TABS */}
+                {(() => {
+                  const tourLlaveMatches = matches.filter(
+                    m => m.tournamentId === currentTour.id && (m.isLlave === true || m.round === 'LLAVES')
+                  );
+                  if (tourLlaveMatches.length === 0) return null;
+
+                  const hasSuizo = tourLlaveMatches.some(m => m.round.toLowerCase().includes('suizo') || m.round.toLowerCase().includes('cruce'));
+                  const countOctavos = tourLlaveMatches.filter(m => m.round.toLowerCase().includes('octav')).length;
+                  const countCuartos = tourLlaveMatches.filter(m => m.round.toLowerCase().includes('cuart')).length;
+                  const countSemis = tourLlaveMatches.filter(m => m.round.toLowerCase().includes('semi')).length;
+                  const countFinal = tourLlaveMatches.filter(m => m.round.toLowerCase().includes('final') && !m.round.toLowerCase().includes('semi') && !m.round.toLowerCase().includes('cuart') && !m.round.toLowerCase().includes('octav')).length;
+
+                  return (
+                    <div className="flex flex-wrap items-center gap-1.5 bg-slate-900/80 p-2 rounded-2xl border border-slate-800">
+                      <button
+                        type="button"
+                        onClick={() => setLlaveStageFilter('ALL')}
+                        className={`px-3 py-1.5 text-xs font-bold rounded-xl transition cursor-pointer ${
+                          llaveStageFilter === 'ALL'
+                            ? 'bg-emerald-600 text-white shadow'
+                            : 'bg-slate-950 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        Todas las Fases ({tourLlaveMatches.length})
+                      </button>
+
+                      {hasSuizo && (
+                        <button
+                          type="button"
+                          onClick={() => setLlaveStageFilter('SUIZO')}
+                          className={`px-3 py-1.5 text-xs font-bold rounded-xl transition cursor-pointer flex items-center gap-1 ${
+                            llaveStageFilter === 'SUIZO'
+                              ? 'bg-amber-600 text-white shadow'
+                              : 'bg-slate-950 text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          <span>👑 Formato Suizo</span>
+                        </button>
+                      )}
+
+                      {countOctavos > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setLlaveStageFilter('OCTAVOS')}
+                          className={`px-3 py-1.5 text-xs font-bold rounded-xl transition cursor-pointer flex items-center gap-1 ${
+                            llaveStageFilter === 'OCTAVOS'
+                              ? 'bg-emerald-600 text-white shadow'
+                              : 'bg-slate-950 text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          <span>🏆 Octavos ({countOctavos})</span>
+                        </button>
+                      )}
+
+                      {countCuartos > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setLlaveStageFilter('CUARTOS')}
+                          className={`px-3 py-1.5 text-xs font-bold rounded-xl transition cursor-pointer flex items-center gap-1 ${
+                            llaveStageFilter === 'CUARTOS'
+                              ? 'bg-emerald-600 text-white shadow'
+                              : 'bg-slate-950 text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          <span>🏅 Cuartos ({countCuartos})</span>
+                        </button>
+                      )}
+
+                      {countSemis > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setLlaveStageFilter('SEMIS')}
+                          className={`px-3 py-1.5 text-xs font-bold rounded-xl transition cursor-pointer flex items-center gap-1 ${
+                            llaveStageFilter === 'SEMIS'
+                              ? 'bg-emerald-600 text-white shadow'
+                              : 'bg-slate-950 text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          <span>🎖️ Semi Final ({countSemis})</span>
+                        </button>
+                      )}
+
+                      {countFinal > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setLlaveStageFilter('FINAL')}
+                          className={`px-3 py-1.5 text-xs font-bold rounded-xl transition cursor-pointer flex items-center gap-1 ${
+                            llaveStageFilter === 'FINAL'
+                              ? 'bg-emerald-600 text-white shadow'
+                              : 'bg-slate-950 text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          <span>🥇 Gran Final ({countFinal})</span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* Match Lists for Llaves */}
                 {(() => {
@@ -4504,17 +5289,25 @@ export default function App() {
               )}
 
               {newTournament.type === 'GRUPOS' && (
-                <div>
-                  <label className="block text-xs font-semibold text-slate-400 mb-1.5">Cantidad de Grupos</label>
-                  <input
-                    type="number"
-                    min={2}
-                    max={8}
-                    required
-                    className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl focus:border-emerald-500 text-slate-200 text-sm focus:outline-none"
-                    value={newTournament.numGroups}
-                    onChange={(e) => setNewTournament(prev => ({ ...prev, numGroups: Number(e.target.value) }))}
-                  />
+                <div className="space-y-2">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-400 mb-1.5">Cantidad de Grupos</label>
+                    <input
+                      type="number"
+                      min={2}
+                      max={8}
+                      required
+                      className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl focus:border-emerald-500 text-slate-200 text-sm focus:outline-none"
+                      value={newTournament.numGroups}
+                      onChange={(e) => setNewTournament(prev => ({ ...prev, numGroups: Number(e.target.value) }))}
+                    />
+                  </div>
+                  <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl flex items-start gap-2.5">
+                    <Crown className="w-4 h-4 text-amber-400 flex-shrink-0 mt-0.5" />
+                    <div className="text-[11px] text-slate-300 leading-relaxed">
+                      <strong className="text-amber-300">¿Vas a usar Formato Suizo (14 Equipos)?</strong> Configura <strong className="text-white">2 Grupos</strong> (de 7 equipos cada uno). Dentro del torneo, en la pestaña <strong className="text-emerald-400">LLAVES</strong> tendrás la opción para generar el Formato Suizo completo con cruces 3A vs 6B, 4A vs 5B y clasificación directa a Cuartos.
+                    </div>
+                  </div>
                 </div>
               )}
 
@@ -6226,14 +7019,14 @@ export default function App() {
                 
                 {/* Visual quick pills */}
                 <div className="flex flex-wrap gap-1.5 mt-1">
-                  {['Segunda Fase', 'Octavos', 'Cuartos', 'Semis', 'Final'].map(p => (
+                  {['Octavos de Final', 'Cuartos de Final', 'Semi Final', 'Gran Final', 'Cruces Clasificatorios', 'Segunda Fase'].map(p => (
                     <button
                       key={p}
                       type="button"
                       onClick={() => setManualLlaveState(prev => ({ ...prev, phaseName: p }))}
                       className={`px-2.5 py-1 text-[10px] font-bold rounded-md border transition cursor-pointer ${
                         manualLlaveState.phaseName === p 
-                          ? 'bg-emerald-600 text-white border-emerald-500' 
+                          ? 'bg-emerald-600 text-white border-emerald-500 shadow-sm' 
                           : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-slate-200'
                       }`}
                     >
@@ -6348,7 +7141,277 @@ export default function App() {
         </div>
       )}
 
-      {/* --- MODAL: PWA INSTALL INSTRUCTIONS --- */}
+      {/* --- MODAL: FORMATO SUIZO (14 EQUIPOS - 2 GRUPOS DE 7) --- */}
+      {showFormatoSuizoModal && currentTour && (
+        <div className="fixed inset-0 z-[120] bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-4xl max-h-[92vh] flex flex-col relative overflow-hidden shadow-2xl my-auto">
+            <div className="absolute top-0 left-0 right-0 h-1.5 bg-gradient-to-r from-amber-500 via-emerald-500 to-green-500" />
+
+            {/* Header */}
+            <div className="p-5 sm:p-6 border-b border-slate-800 flex-shrink-0">
+              <div className="flex items-center justify-between gap-4">
+                <div className="flex items-center gap-3">
+                  <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-amber-500/20 to-emerald-500/20 border border-amber-500/40 flex items-center justify-center text-amber-400 flex-shrink-0 shadow-inner">
+                    <Crown className="w-6 h-6 fill-amber-400/20" />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-base sm:text-lg font-black text-white uppercase tracking-wider">
+                        Formato Suizo (14 Equipos)
+                      </h3>
+                      <span className="px-2 py-0.5 text-[10px] font-black rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                        2 Grupos de 7
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Torneo: <span className="text-slate-200 font-bold">{currentTour.name}</span> • Cruces cruzados y clasificación directa a Cuartos
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setShowFormatoSuizoModal(false)}
+                  className="w-8 h-8 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center text-sm transition cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+
+            {/* Scrollable Content */}
+            <div className="p-5 sm:p-6 space-y-6 overflow-y-auto flex-1">
+              {/* How it works info card */}
+              <div className="bg-gradient-to-br from-slate-950 via-slate-900 to-emerald-950/40 p-4 sm:p-5 rounded-2xl border border-emerald-900/40 shadow-inner">
+                <div className="flex items-center gap-2 mb-3">
+                  <Sparkles className="w-4 h-4 text-amber-400" />
+                  <span className="text-xs font-black uppercase tracking-wider text-slate-200">
+                    Reglas Oficiales del Formato Suizo (14 Equipos):
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                  <div className="p-3 bg-slate-900/90 rounded-xl border border-emerald-500/30 space-y-1">
+                    <span className="font-black text-emerald-400 flex items-center gap-1.5 text-[11px] uppercase tracking-wide">
+                      <Check className="w-3.5 h-3.5" /> 1° y 2° de cada grupo
+                    </span>
+                    <p className="text-slate-300 font-bold">Pasan DIRECTO a Cuartos de Final</p>
+                    <p className="text-[11px] text-slate-400">1°A, 2°A, 1°B y 2°B esperan a los 4 ganadores de los cruces clasificatorios.</p>
+                  </div>
+
+                  <div className="p-3 bg-slate-900/90 rounded-xl border border-amber-500/30 space-y-1">
+                    <span className="font-black text-amber-400 flex items-center gap-1.5 text-[11px] uppercase tracking-wide">
+                      <Zap className="w-3.5 h-3.5" /> Del 3° al 6° de cada grupo
+                    </span>
+                    <p className="text-slate-300 font-bold">Cruces Clasificatorios Cruzados</p>
+                    <p className="text-[11px] text-slate-400">
+                      • Cruce 1: 3°A vs 6°B<br />
+                      • Cruce 2: 4°A vs 5°B<br />
+                      • Cruce 3: 3°B vs 6°A<br />
+                      • Cruce 4: 4°B vs 5°A
+                    </p>
+                  </div>
+
+                  <div className="p-3 bg-slate-900/90 rounded-xl border border-red-500/30 space-y-1">
+                    <span className="font-black text-red-400 flex items-center gap-1.5 text-[11px] uppercase tracking-wide">
+                      <Trash2 className="w-3.5 h-3.5" /> 7° de cada grupo
+                    </span>
+                    <p className="text-slate-300 font-bold">Quedan ELIMINADOS</p>
+                    <p className="text-[11px] text-slate-400">El último de la tabla (7° lugar de cada grupo) queda automáticamente fuera del torneo.</p>
+                  </div>
+                </div>
+
+                {/* Cuartos de final structure breakdown */}
+                <div className="mt-4 pt-3 border-t border-slate-800/80">
+                  <span className="text-[11px] font-black uppercase tracking-wider text-slate-400 block mb-2">
+                    Emparejamientos en Cuartos de Final (8 Equipos):
+                  </span>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-[11px]">
+                    <div className="p-2.5 bg-slate-950 rounded-xl border border-slate-800">
+                      <span className="text-amber-400 font-bold block">Cuartos 1</span>
+                      <span className="text-white font-medium">1° Grupo A</span>
+                      <span className="text-slate-500 block text-[10px]">vs Ganador Cruce 4 (4°B vs 5°A)</span>
+                    </div>
+                    <div className="p-2.5 bg-slate-950 rounded-xl border border-slate-800">
+                      <span className="text-amber-400 font-bold block">Cuartos 2</span>
+                      <span className="text-white font-medium">2° Grupo B</span>
+                      <span className="text-slate-500 block text-[10px]">vs Ganador Cruce 1 (3°A vs 6°B)</span>
+                    </div>
+                    <div className="p-2.5 bg-slate-950 rounded-xl border border-slate-800">
+                      <span className="text-amber-400 font-bold block">Cuartos 3</span>
+                      <span className="text-white font-medium">1° Grupo B</span>
+                      <span className="text-slate-500 block text-[10px]">vs Ganador Cruce 2 (4°A vs 5°B)</span>
+                    </div>
+                    <div className="p-2.5 bg-slate-950 rounded-xl border border-slate-800">
+                      <span className="text-amber-400 font-bold block">Cuartos 4</span>
+                      <span className="text-white font-medium">2° Grupo A</span>
+                      <span className="text-slate-500 block text-[10px]">vs Ganador Cruce 3 (3°B vs 6°A)</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Real-time group standings preview */}
+              <div>
+                <div className="flex items-center justify-between mb-3">
+                  <div className="flex items-center gap-2">
+                    <Trophy className="w-4 h-4 text-emerald-400" />
+                    <span className="text-xs font-black uppercase tracking-wider text-slate-200">
+                      Estado Actual de los Grupos según Tabla de Posiciones:
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-emerald-400 font-bold">
+                    🔄 Se actualiza en tiempo real
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {['A', 'B'].map(groupLetter => {
+                    const groupStandings = calculateStandings(currentTour.id, groupLetter);
+                    return (
+                      <div key={groupLetter} className="bg-slate-950/70 p-4 rounded-2xl border border-slate-800 space-y-2.5">
+                        <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                          <span className="text-xs font-black uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
+                            <Users className="w-3.5 h-3.5" /> Grupo {groupLetter}
+                          </span>
+                          <span className="text-[10px] text-slate-400">
+                            {groupStandings.length} equipos registrados
+                          </span>
+                        </div>
+
+                        {groupStandings.length === 0 ? (
+                          <p className="text-xs text-slate-500 italic py-4 text-center">
+                            No hay equipos con partidos o asignados al Grupo {groupLetter}.
+                          </p>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {groupStandings.map((row, idx) => {
+                              const rank = idx + 1;
+                              const team = teams.find(t => t.id === row.teamId);
+                              let statusBadge = null;
+
+                              if (rank === 1 || rank === 2) {
+                                statusBadge = (
+                                  <span className="px-2 py-0.5 text-[9px] font-black rounded-md bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 whitespace-nowrap">
+                                    Directo a Cuartos 🟢
+                                  </span>
+                                );
+                              } else if (rank >= 3 && rank <= 6) {
+                                statusBadge = (
+                                  <span className="px-2 py-0.5 text-[9px] font-black rounded-md bg-amber-500/20 text-amber-300 border border-amber-500/30 whitespace-nowrap">
+                                    A Cruces ⚔️
+                                  </span>
+                                );
+                              } else if (rank >= 7) {
+                                statusBadge = (
+                                  <span className="px-2 py-0.5 text-[9px] font-black rounded-md bg-red-500/20 text-red-400 border border-red-500/30 whitespace-nowrap">
+                                    Eliminado ❌
+                                  </span>
+                                );
+                              }
+
+                              return (
+                                <div
+                                  key={row.teamId}
+                                  className={`flex items-center justify-between p-2 rounded-xl border text-xs ${
+                                    rank <= 2
+                                      ? 'bg-emerald-950/20 border-emerald-900/30 text-white'
+                                      : rank <= 6
+                                      ? 'bg-slate-900/60 border-slate-800 text-slate-200'
+                                      : 'bg-red-950/10 border-red-900/30 text-slate-400 opacity-75'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <span className={`w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-black ${
+                                      rank === 1 ? 'bg-amber-500 text-slate-950' : rank === 2 ? 'bg-slate-300 text-slate-950' : 'bg-slate-800 text-slate-300'
+                                    }`}>
+                                      {rank}
+                                    </span>
+                                    {team && renderTeamBadge(team, 'w-5 h-5')}
+                                    <span className="font-bold truncate max-w-[130px] sm:max-w-[170px]">
+                                      {team?.name || row.teamId}
+                                    </span>
+                                  </div>
+
+                                  <div className="flex items-center gap-2">
+                                    <span className="text-[11px] font-mono font-bold text-slate-300">
+                                      {row.points} pts
+                                    </span>
+                                    {statusBadge}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Replace existing checkbox */}
+              <div className="bg-slate-950/60 p-3.5 rounded-2xl border border-slate-800 flex items-center gap-3">
+                <input
+                  type="checkbox"
+                  id="replaceExistingSuizo"
+                  checked={formatoSuizoReplaceExisting}
+                  onChange={(e) => setFormatoSuizoReplaceExisting(e.target.checked)}
+                  className="w-4 h-4 rounded text-emerald-600 bg-slate-900 border-slate-700 focus:ring-emerald-500 cursor-pointer"
+                />
+                <label htmlFor="replaceExistingSuizo" className="text-xs text-slate-300 cursor-pointer font-medium">
+                  Reemplazar llaves existentes del torneo en estas fases si ya fueron generadas previamente
+                </label>
+              </div>
+            </div>
+
+            {/* Modal Footer with 3 Generation Options */}
+            <div className="p-4 sm:p-5 border-t border-slate-800 bg-slate-950/80 flex flex-col sm:flex-row items-center justify-between gap-3 flex-shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowFormatoSuizoModal(false)}
+                className="w-full sm:w-auto px-4 py-2.5 bg-slate-800 hover:bg-slate-750 text-slate-300 text-xs font-bold rounded-xl transition cursor-pointer"
+              >
+                Cerrar
+              </button>
+
+              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
+                <button
+                  type="button"
+                  onClick={() => handleGenerateFormatoSuizo('cruces')}
+                  className="flex-1 sm:flex-none px-3.5 py-2.5 bg-slate-850 hover:bg-slate-800 text-amber-300 text-xs font-black rounded-xl border border-amber-500/30 transition cursor-pointer flex items-center justify-center gap-1.5 shadow"
+                  title="Genera únicamente los 4 Cruces Clasificatorios (3A vs 6B, 4A vs 5B, 3B vs 6A, 4B vs 5A)"
+                >
+                  <Zap className="w-3.5 h-3.5 text-amber-400" />
+                  <span>1. Solo Cruces (4)</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleGenerateFormatoSuizo('full')}
+                  className="flex-1 sm:flex-none px-3.5 py-2.5 bg-emerald-850 hover:bg-emerald-800 text-emerald-200 text-xs font-black rounded-xl border border-emerald-500/40 transition cursor-pointer flex items-center justify-center gap-1.5 shadow"
+                  title="Genera los 4 Cruces Clasificatorios + los 4 Cuartos de Final esperando ganadores"
+                >
+                  <Trophy className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>2. Cruces + Cuartos (8)</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleGenerateFormatoSuizo('all')}
+                  className="w-full sm:w-auto px-5 py-2.5 bg-gradient-to-r from-amber-500 via-emerald-500 to-green-500 hover:from-amber-400 hover:to-emerald-400 text-slate-950 text-xs font-black rounded-xl transition cursor-pointer shadow-lg shadow-amber-950/40 flex items-center justify-center gap-2 transform hover:-translate-y-0.5"
+                  title="Genera el Formato Suizo Completo: Cruces, Cuartos de Final, Semi Final y Gran Final"
+                >
+                  <Crown className="w-4 h-4 text-slate-950 fill-current" />
+                  <span>🏆 Formato Suizo Completo</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+
       {showInstallModal && (
         <div className="fixed inset-0 z-[120] bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-sm p-6 relative overflow-hidden shadow-2xl">
