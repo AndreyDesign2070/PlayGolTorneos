@@ -6,10 +6,10 @@ import mqtt from "mqtt";
 
 const MQTT_BROKER = "wss://broker.hivemq.com:8884/mqtt";
 const APP_ID = "184d974d-929a-4d47-812c-35e4e28a3f4a";
-const TOPIC_ACTION = `playgol/v3/action/${APP_ID}`;
-const TOPIC_SYNC = `playgol/v3/sync/${APP_ID}`;
-const TOPIC_NOTIF = `playgol/v3/notif/${APP_ID}`;
-const TOPIC_REQ = `playgol/v3/req/${APP_ID}`;
+const TOPIC_ACTION = `playgol/v4/action/${APP_ID}`;
+const TOPIC_SYNC = `playgol/v4/sync/${APP_ID}`;
+const TOPIC_NOTIF = `playgol/v4/notif/${APP_ID}`;
+const TOPIC_REQ = `playgol/v4/req/${APP_ID}`;
 
 async function startServer() {
   const app = express();
@@ -45,19 +45,56 @@ async function startServer() {
           teams: parsed.teams || [],
           tournaments: parsed.tournaments || [],
           matches: parsed.matches || [],
-          notifications: parsed.notifications || []
+          notifications: parsed.notifications || [],
+          deletedTeamIds: Array.isArray(parsed.deletedTeamIds) ? parsed.deletedTeamIds : [],
+          deletedTournamentIds: Array.isArray(parsed.deletedTournamentIds) ? parsed.deletedTournamentIds : [],
+          deletedMatchIds: Array.isArray(parsed.deletedMatchIds) ? parsed.deletedMatchIds : []
         };
       }
     } catch (e) {
       console.error("Error reading data file:", e);
     }
-    return { teams: [], tournaments: [], matches: [], notifications: [] };
+    return {
+      teams: [],
+      tournaments: [],
+      matches: [],
+      notifications: [],
+      deletedTeamIds: [],
+      deletedTournamentIds: [],
+      deletedMatchIds: []
+    };
   };
 
   // Helper to write state
   const writeState = (state: any) => {
     try {
-      fs.writeFileSync(DATA_FILE, JSON.stringify(state, null, 2), "utf-8");
+      const delTeams = new Set<string>(Array.isArray(state.deletedTeamIds) ? state.deletedTeamIds : []);
+      const delTours = new Set<string>(Array.isArray(state.deletedTournamentIds) ? state.deletedTournamentIds : []);
+      const delMatches = new Set<string>(Array.isArray(state.deletedMatchIds) ? state.deletedMatchIds : []);
+
+      const sanitized = {
+        ...state,
+        teams: (state.teams || []).filter((t: any) => t && t.id && !delTeams.has(t.id)),
+        tournaments: (state.tournaments || [])
+          .filter((t: any) => t && t.id && !delTours.has(t.id))
+          .map((t: any) => ({
+            ...t,
+            teams: Array.isArray(t.teams) ? t.teams.filter((tt: any) => tt && !delTeams.has(tt.teamId)) : []
+          })),
+        matches: (state.matches || []).filter(
+          (m: any) =>
+            m &&
+            m.id &&
+            !delMatches.has(m.id) &&
+            !delTours.has(m.tournamentId) &&
+            (!m.teamAId || !delTeams.has(m.teamAId)) &&
+            (!m.teamBId || !delTeams.has(m.teamBId))
+        ),
+        deletedTeamIds: Array.from(delTeams).slice(-500),
+        deletedTournamentIds: Array.from(delTours).slice(-500),
+        deletedMatchIds: Array.from(delMatches).slice(-1500)
+      };
+      fs.writeFileSync(DATA_FILE, JSON.stringify(sanitized, null, 2), "utf-8");
       return true;
     } catch (e) {
       console.error("Error writing data file:", e);
@@ -91,7 +128,7 @@ async function startServer() {
 
     mqttClient.on("connect", () => {
       console.log("Server connected to MQTT Cloud Broker");
-      mqttClient?.subscribe([TOPIC_ACTION, TOPIC_SYNC, TOPIC_NOTIF], { qos: 1 });
+      mqttClient?.subscribe([TOPIC_ACTION, TOPIC_NOTIF], { qos: 1 });
     });
 
     mqttClient.on("message", (topic, msg) => {
@@ -103,56 +140,101 @@ async function startServer() {
           let modified = false;
           let notifToSend = null;
 
+          const delTeams = new Set<string>(current.deletedTeamIds || []);
+          const delTours = new Set<string>(current.deletedTournamentIds || []);
+          const delMatches = new Set<string>(current.deletedMatchIds || []);
+
           if (action.type === "MATCH_SCORE_UPDATE") {
-            current.matches = current.matches.map((m: any) => {
-              if (m.id === action.matchId) {
-                return {
-                  ...m,
-                  scoreA: action.scoreA,
-                  scoreB: action.scoreB,
-                  penaltiesA: action.penaltiesA ?? m.penaltiesA,
-                  penaltiesB: action.penaltiesB ?? m.penaltiesB,
-                  played: action.played
-                };
-              }
-              return m;
-            });
-            modified = true;
+            if (!delMatches.has(action.matchId)) {
+              current.matches = current.matches.map((m: any) => {
+                if (m.id === action.matchId) {
+                  return {
+                    ...m,
+                    scoreA: action.scoreA,
+                    scoreB: action.scoreB,
+                    penaltiesA: action.penaltiesA ?? m.penaltiesA,
+                    penaltiesB: action.penaltiesB ?? m.penaltiesB,
+                    played: action.played
+                  };
+                }
+                return m;
+              });
+              modified = true;
+            }
           } else if (action.type === "MATCHES_UPDATE" && Array.isArray(action.matches)) {
-            const updateMap = new Map(action.matches.map((m: any) => [m.id, m]));
-            current.matches = current.matches.map((m: any) => updateMap.get(m.id) || m);
-            // Append any brand new matches
-            action.matches.forEach((m: any) => {
-              if (!current.matches.some((cm: any) => cm.id === m.id)) {
-                current.matches.push(m);
+            const validIncoming = action.matches.filter((m: any) => m && m.id && !delMatches.has(m.id));
+            if (action.tournamentId && !delTours.has(action.tournamentId)) {
+              const otherMatches = current.matches.filter((m: any) => m.tournamentId !== action.tournamentId);
+              current.matches = [...otherMatches, ...validIncoming];
+            } else {
+              const updateMap = new Map(validIncoming.map((m: any) => [m.id, m]));
+              current.matches = current.matches.map((m: any) => updateMap.get(m.id) || m);
+              validIncoming.forEach((m: any) => {
+                if (!current.matches.some((cm: any) => cm.id === m.id)) {
+                  current.matches.push(m);
+                }
+              });
+            }
+            modified = true;
+          } else if (action.type === "MATCH_ADD" && action.match) {
+            if (!delMatches.has(action.match.id) && !delTours.has(action.match.tournamentId)) {
+              if (!current.matches.some((m: any) => m.id === action.match.id)) {
+                current.matches = [...current.matches, action.match];
+                modified = true;
               }
-            });
+            }
+          } else if (action.type === "MATCH_DELETE" && action.matchId) {
+            delMatches.add(action.matchId);
+            current.deletedMatchIds = Array.from(delMatches).slice(-1500);
+            current.matches = current.matches.filter((m: any) => m.id !== action.matchId);
             modified = true;
           } else if (action.type === "TOURNAMENT_CREATE" && action.tournament) {
-            if (!current.tournaments.some((t: any) => t.id === action.tournament.id)) {
+            if (!delTours.has(action.tournament.id) && !current.tournaments.some((t: any) => t.id === action.tournament.id)) {
               current.tournaments = [action.tournament, ...current.tournaments];
               if (Array.isArray(action.matches)) {
-                current.matches = [...current.matches, ...action.matches];
+                const validNewMatches = action.matches.filter((m: any) => m && m.id && !delMatches.has(m.id));
+                current.matches = [...current.matches, ...validNewMatches];
               }
               modified = true;
             }
           } else if (action.type === "TOURNAMENT_UPDATE" && action.tournament) {
-            current.tournaments = current.tournaments.map((t: any) => t.id === action.tournament.id ? action.tournament : t);
-            modified = true;
+            if (!delTours.has(action.tournament.id)) {
+              current.tournaments = current.tournaments.map((t: any) => t.id === action.tournament.id ? action.tournament : t);
+              modified = true;
+            }
           } else if (action.type === "TOURNAMENT_DELETE" && action.tournamentId) {
+            delTours.add(action.tournamentId);
+            current.deletedTournamentIds = Array.from(delTours).slice(-500);
+            current.matches
+              .filter((m: any) => m.tournamentId === action.tournamentId)
+              .forEach((m: any) => delMatches.add(m.id));
+            current.deletedMatchIds = Array.from(delMatches).slice(-1500);
             current.tournaments = current.tournaments.filter((t: any) => t.id !== action.tournamentId);
             current.matches = current.matches.filter((m: any) => m.tournamentId !== action.tournamentId);
             modified = true;
           } else if (action.type === "TEAM_CREATE" && action.team) {
-            if (!current.teams.some((t: any) => t.id === action.team.id)) {
+            if (!delTeams.has(action.team.id) && !current.teams.some((t: any) => t.id === action.team.id)) {
               current.teams = [...current.teams, action.team];
               modified = true;
             }
           } else if (action.type === "TEAM_UPDATE" && action.team) {
-            current.teams = current.teams.map((t: any) => t.id === action.team.id ? action.team : t);
-            modified = true;
+            if (!delTeams.has(action.team.id)) {
+              current.teams = current.teams.map((t: any) => t.id === action.team.id ? action.team : t);
+              modified = true;
+            }
           } else if (action.type === "TEAM_DELETE" && action.teamId) {
+            delTeams.add(action.teamId);
+            current.deletedTeamIds = Array.from(delTeams).slice(-500);
+            current.matches
+              .filter((m: any) => m.teamAId === action.teamId || m.teamBId === action.teamId)
+              .forEach((m: any) => delMatches.add(m.id));
+            current.deletedMatchIds = Array.from(delMatches).slice(-1500);
             current.teams = current.teams.filter((t: any) => t.id !== action.teamId);
+            current.tournaments = current.tournaments.map((t: any) => ({
+              ...t,
+              teams: Array.isArray(t.teams) ? t.teams.filter((tt: any) => tt.teamId !== action.teamId) : []
+            }));
+            current.matches = current.matches.filter((m: any) => m.teamAId !== action.teamId && m.teamBId !== action.teamId);
             modified = true;
           }
 
@@ -163,24 +245,13 @@ async function startServer() {
               timestamp: Date.now(),
               tournamentId: action.tournamentId
             };
-            current.notifications = [notifToSend, ...(current.notifications || [])].slice(0, 50);
+            current.notifications = [notifToSend, ...(current.notifications || [])].slice(0, 30);
             modified = true;
           }
 
           if (modified) {
             writeState(current);
             broadcastState(current, notifToSend);
-          }
-        } else if (topic === TOPIC_SYNC && payload && payload.tournaments) {
-          if (payload.senderId !== "server") {
-            const newState = {
-              teams: payload.teams || [],
-              tournaments: payload.tournaments || [],
-              matches: payload.matches || [],
-              notifications: payload.notifications || []
-            };
-            writeState(newState);
-            broadcastState(newState, payload.notification);
           }
         }
       } catch (err) {}
@@ -275,15 +346,28 @@ async function startServer() {
 
   // 3. Write and broadcast full state
   app.post("/api/state", (req, res) => {
-    const { teams, tournaments, matches, notifications, notification } = req.body;
+    const {
+      teams,
+      tournaments,
+      matches,
+      notifications,
+      notification,
+      deletedTeamIds,
+      deletedTournamentIds,
+      deletedMatchIds
+    } = req.body;
     if (!Array.isArray(teams) || !Array.isArray(tournaments) || !Array.isArray(matches)) {
       return res.status(400).json({ error: "Invalid state structure" });
     }
-    const fullState = { 
-      teams, 
-      tournaments, 
-      matches, 
-      notifications: Array.isArray(notifications) ? notifications : [] 
+    const existing = readState();
+    const fullState = {
+      teams,
+      tournaments,
+      matches,
+      notifications: Array.isArray(notifications) ? notifications : [],
+      deletedTeamIds: Array.from(new Set([...(existing.deletedTeamIds || []), ...(Array.isArray(deletedTeamIds) ? deletedTeamIds : [])])).slice(-500),
+      deletedTournamentIds: Array.from(new Set([...(existing.deletedTournamentIds || []), ...(Array.isArray(deletedTournamentIds) ? deletedTournamentIds : [])])).slice(-500),
+      deletedMatchIds: Array.from(new Set([...(existing.deletedMatchIds || []), ...(Array.isArray(deletedMatchIds) ? deletedMatchIds : [])])).slice(-1500)
     };
     const success = writeState(fullState);
     if (success) {

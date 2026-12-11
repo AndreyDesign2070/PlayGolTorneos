@@ -10,12 +10,12 @@ import {
   Star, Crown, Zap, Eye, EyeOff, Bell, Clock, MapPin, Wand2, Layers, Settings, ChevronRight
 } from 'lucide-react';
 
-import { auth, db } from './lib/firebase';
+import { auth, db, OperationType, handleFirestoreError, testFirestoreConnection } from './lib/firebase';
 import { 
-  onSnapshot, collection, getDocs, getDoc, doc, setDoc, deleteDoc, writeBatch 
+  onSnapshot, collection, getDocs, getDocFromServer, doc, runTransaction, writeBatch 
 } from 'firebase/firestore';
 import { 
-  onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, signInAnonymously 
+  onAuthStateChanged, signOut 
 } from 'firebase/auth';
 import { INITIAL_TEAMS, INITIAL_TOURNAMENTS, INITIAL_MATCHES } from './initialData';
 import { realtimeSync, SyncPayload, RealtimeAction } from './lib/realtimeSync';
@@ -45,7 +45,15 @@ export interface Team {
   logoUrl?: string; // Base64 uploaded custom image
 }
 
-export type TournamentType = 'LIGA' | 'GRUPOS' | 'ELIMINACION_DIRECTA' | 'FASE_FINAL';
+export type TournamentType = 'LIGA' | 'GRUPOS' | 'SISTEMA_SUIZO' | 'ELIMINACION_DIRECTA' | 'FASE_FINAL';
+
+export const isGroupTournamentType = (type?: TournamentType | null): boolean =>
+  type === 'GRUPOS' || type === 'SISTEMA_SUIZO';
+
+export const formatTournamentTypeLabel = (type?: TournamentType | null): string => {
+  if (type === 'SISTEMA_SUIZO') return 'SISTEMA SUIZO';
+  return (type || '').replace(/_/g, ' ');
+};
 
 export interface TournamentTeam {
   teamId: string;
@@ -56,7 +64,7 @@ export interface Tournament {
   id: string;
   name: string;
   type: TournamentType;
-  numGroups?: number; // For GRUPOS
+  numGroups?: number; // For GRUPOS / SISTEMA_SUIZO (always 2)
   numTeams?: number; // For LIGA / ELIMINACION_DIRECTA
   faseFinalType?: 'octavos' | 'cuartos' | 'semis'; // For FASE_FINAL
   teams: TournamentTeam[];
@@ -157,6 +165,140 @@ async function fetchWithRetry(url: string, options: RequestInit = {}, retries = 
   }
 }
 
+const CACHE_VERSION = 'playgol_v5_protected';
+const TOMBSTONES_STORAGE_KEY = 'playgol_tombstones_v5';
+const PENDING_OPS_STORAGE_KEY = 'playgol_pending_ops_v5';
+
+interface TombstonesState {
+  teamIds: string[];
+  tournamentIds: string[];
+  matchIds: string[];
+}
+
+type PendingCloudOp =
+  | { opId: string; type: 'UPSERT_TEAM'; team: Team; notification?: AppNotification }
+  | { opId: string; type: 'DELETE_TEAM'; teamId: string; notification?: AppNotification }
+  | { opId: string; type: 'UPSERT_TOURNAMENT'; tournament: Tournament; notification?: AppNotification }
+  | { opId: string; type: 'DELETE_TOURNAMENT'; tournamentId: string; notification?: AppNotification }
+  | { opId: string; type: 'ADD_MATCH'; match: Match; updatedTournament?: Tournament; notification?: AppNotification }
+  | { opId: string; type: 'UPSERT_MATCH'; match: Match; extraMatches?: Match[]; notification?: AppNotification }
+  | { opId: string; type: 'ADD_MATCHES'; tournamentId: string; matches: Match[]; notification?: AppNotification }
+  | { opId: string; type: 'REPLACE_TOURNAMENT_MATCHES'; tournamentId: string; matches: Match[]; removedMatchIds?: string[]; targetRound?: string; updatedTournament?: Tournament; notification?: AppNotification }
+  | { opId: string; type: 'DELETE_MATCH'; matchId: string; notification?: AppNotification }
+  | { opId: string; type: 'SET_NOTIFICATIONS'; notifications: AppNotification[]; lastNotification?: AppNotification | null }
+  | { opId: string; type: 'IMPORT_STATE'; teams: Team[]; tournaments: Tournament[]; matches: Match[]; clearTombstonesForImported?: boolean; notification?: AppNotification }
+  | { opId: string; type: 'RESET_ALL' };
+
+const createOpId = (): string =>
+  `op-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
+
+const capIdList = (items: string[], max: number): string[] => {
+  const seen = new Set<string>();
+  const deduped: string[] = [];
+  for (let i = items.length - 1; i >= 0; i--) {
+    const val = items[i];
+    if (typeof val === 'string' && val && !seen.has(val)) {
+      seen.add(val);
+      deduped.unshift(val);
+    }
+  }
+  return deduped.length > max ? deduped.slice(deduped.length - max) : deduped;
+};
+
+const mergeTombstones = (
+  base: TombstonesState,
+  incoming?: Partial<TombstonesState> | null
+): TombstonesState => ({
+  teamIds: capIdList([...(base.teamIds || []), ...(incoming?.teamIds || [])], 500),
+  tournamentIds: capIdList([...(base.tournamentIds || []), ...(incoming?.tournamentIds || [])], 500),
+  matchIds: capIdList([...(base.matchIds || []), ...(incoming?.matchIds || [])], 1500),
+});
+
+const sanitizeWithTombstones = (
+  rawTeams: Team[],
+  rawTournaments: Tournament[],
+  rawMatches: Match[],
+  tombstones: TombstonesState
+): { teams: Team[]; tournaments: Tournament[]; matches: Match[] } => {
+  const deadTeams = new Set(tombstones.teamIds || []);
+  const deadTours = new Set(tombstones.tournamentIds || []);
+  const deadMatches = new Set(tombstones.matchIds || []);
+
+  const teams = (Array.isArray(rawTeams) ? rawTeams : []).filter(
+    t => t && typeof t.id === 'string' && !deadTeams.has(t.id)
+  );
+  const tournaments = (Array.isArray(rawTournaments) ? rawTournaments : [])
+    .filter(t => t && typeof t.id === 'string' && !deadTours.has(t.id))
+    .map(t => ({
+      ...t,
+      teams: Array.isArray(t.teams)
+        ? t.teams.filter(tt => tt && typeof tt.teamId === 'string' && !deadTeams.has(tt.teamId))
+        : []
+    }));
+  const matches = (Array.isArray(rawMatches) ? rawMatches : []).filter(
+    m =>
+      m &&
+      typeof m.id === 'string' &&
+      !deadMatches.has(m.id) &&
+      !deadTours.has(m.tournamentId) &&
+      (!m.teamAId || !deadTeams.has(m.teamAId)) &&
+      (!m.teamBId || !deadTeams.has(m.teamBId))
+  );
+
+  return { teams, tournaments, matches };
+};
+
+const loadLocalTombstones = (): TombstonesState => {
+  try {
+    const raw = localStorage.getItem(TOMBSTONES_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        teamIds: Array.isArray(parsed?.teamIds) ? capIdList(parsed.teamIds, 500) : [],
+        tournamentIds: Array.isArray(parsed?.tournamentIds) ? capIdList(parsed.tournamentIds, 500) : [],
+        matchIds: Array.isArray(parsed?.matchIds) ? capIdList(parsed.matchIds, 1500) : [],
+      };
+    }
+  } catch {}
+  return { teamIds: [], tournamentIds: [], matchIds: [] };
+};
+
+const saveLocalTombstones = (tombstones: TombstonesState) => {
+  try {
+    localStorage.setItem(TOMBSTONES_STORAGE_KEY, JSON.stringify(tombstones));
+  } catch {}
+};
+
+const loadPendingOps = (): PendingCloudOp[] => {
+  try {
+    const raw = localStorage.getItem(PENDING_OPS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {}
+  return [];
+};
+
+const savePendingOps = (ops: PendingCloudOp[]) => {
+  try {
+    localStorage.setItem(PENDING_OPS_STORAGE_KEY, JSON.stringify(ops.slice(-100)));
+  } catch {}
+};
+
+try {
+  if (typeof window !== 'undefined' && window.localStorage) {
+    if (localStorage.getItem('playgol_cache_version') !== CACHE_VERSION) {
+      localStorage.removeItem('playgol_teams_cache');
+      localStorage.removeItem('playgol_tournaments_cache');
+      localStorage.removeItem('playgol_matches_cache');
+      localStorage.removeItem('playgol_last_updated');
+      localStorage.removeItem('playgol_last_read_notif');
+      localStorage.setItem('playgol_cache_version', CACHE_VERSION);
+    }
+  }
+} catch {}
+
 export default function App() {
   // --- STATE ---
   const [role, setRole] = useState<'admin' | 'visitor' | null>(() => {
@@ -172,7 +314,7 @@ export default function App() {
       const cached = localStorage.getItem('playgol_teams_cache');
       if (cached) {
         const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed)) return parsed;
       }
     } catch {}
     return INITIAL_TEAMS;
@@ -182,7 +324,7 @@ export default function App() {
       const cached = localStorage.getItem('playgol_tournaments_cache');
       if (cached) {
         const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed)) return parsed;
       }
     } catch {}
     return INITIAL_TOURNAMENTS;
@@ -192,7 +334,7 @@ export default function App() {
       const cached = localStorage.getItem('playgol_matches_cache');
       if (cached) {
         const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed)) return parsed;
       }
     } catch {}
     return INITIAL_MATCHES;
@@ -332,8 +474,10 @@ export default function App() {
     message: string;
     confirmText: string;
     cancelText: string;
+    requireText?: string;
     onConfirm: () => void;
   } | null>(null);
+  const [confirmTypedText, setConfirmTypedText] = useState('');
 
   // Manual Llaves / Brackets creation state
   const [showAddManualLlaveModal, setShowAddManualLlaveModal] = useState(false);
@@ -346,7 +490,7 @@ export default function App() {
     played: false
   });
 
-  // Formato Suizo (14 Equipos - 2 Grupos de 7) state
+  // Formato Suizo (2 Grupos) state
   const [showFormatoSuizoModal, setShowFormatoSuizoModal] = useState(false);
   const [formatoSuizoReplaceExisting, setFormatoSuizoReplaceExisting] = useState(false);
   const [llaveStageFilter, setLlaveStageFilter] = useState<string>('ALL');
@@ -356,16 +500,20 @@ export default function App() {
     message: string,
     onConfirm: () => void,
     confirmText = 'Eliminar',
-    cancelText = 'Cancelar'
+    cancelText = 'Cancelar',
+    requireText?: string
   ) => {
+    setConfirmTypedText('');
     setConfirmModalState({
       isOpen: true,
       title,
       message,
       confirmText,
       cancelText,
+      requireText,
       onConfirm: () => {
         onConfirm();
+        setConfirmTypedText('');
         setConfirmModalState(null);
       }
     });
@@ -381,6 +529,13 @@ export default function App() {
   const latestTeamsRef = useRef<Team[]>(teams);
   const latestTournamentsRef = useRef<Tournament[]>(tournaments);
   const latestMatchesRef = useRef<Match[]>(matches);
+  const latestNotificationsRef = useRef<AppNotification[]>(notifications);
+  const tombstonesRef = useRef<TombstonesState>(loadLocalTombstones());
+  const serverRevisionRef = useRef<number>(0);
+  const hasConfirmedCloudLoadRef = useRef<boolean>(false);
+  const pendingCloudOpsRef = useRef<PendingCloudOp[]>(loadPendingOps());
+  const isTransactionFlushRunningRef = useRef<boolean>(false);
+  const transactionFlushTimerRef = useRef<any>(null);
 
   useEffect(() => {
     latestTeamsRef.current = teams;
@@ -393,6 +548,10 @@ export default function App() {
   useEffect(() => {
     latestMatchesRef.current = matches;
   }, [matches]);
+
+  useEffect(() => {
+    latestNotificationsRef.current = notifications;
+  }, [notifications]);
   const [showNotificationsModal, setShowNotificationsModal] = useState(false);
   const [showInstallModal, setShowInstallModal] = useState(false);
   const [showNotifDropdown, setShowNotifDropdown] = useState(false);
@@ -481,20 +640,27 @@ export default function App() {
   const tourFileInputRef = useRef<HTMLInputElement>(null);
   const editTourFileInputRef = useRef<HTMLInputElement>(null);
 
-  // Monotonic timestamp tracker to prevent older/stale cache or peer syncs from overwriting newer state
-  const lastStateTimestampRef = useRef<number>(() => {
-    try {
-      const s = localStorage.getItem('playgol_last_updated');
-      return s ? Number(s) : 0;
-    } catch {
-      return 0;
-    }
-  });
+  // Monotonic timestamp tracker to prevent older/stale snapshots from overwriting newer local mutations
+  const lastStateTimestampRef = useRef<number>(
+    (() => {
+      try {
+        const s = localStorage.getItem('playgol_last_updated');
+        return s ? Number(s) || 0 : 0;
+      } catch {
+        return 0;
+      }
+    })()
+  );
+  const lastLocalMutationAtRef = useRef<number>(0);
 
-  // --- INITIAL SEED DATA & REAL-TIME 1:1 SYNC ENGINE ---
+  // --- INITIAL SEED DATA & REAL-TIME 1:1 TRANSACTIONAL SYNC ENGINE ---
   useEffect(() => {
     let isMounted = true;
     let eventSource: EventSource | null = null;
+    let retryOpsInterval: any = null;
+
+    // 0. Probe Firestore connectivity on startup
+    testFirestoreConnection().catch(() => {});
 
     // 1. Listen to Auth State changes in Firebase Auth (optional background sync)
     const unsubscribeAuth = onAuthStateChanged(auth, (user) => {
@@ -509,24 +675,24 @@ export default function App() {
       }
     });
 
-    // Auto sign-in anonymously if not authenticated to ensure robust Firebase security clearance
-    if (!auth.currentUser) {
-      signInAnonymously(auth).catch(() => {});
-    }
-
-    // Unified function to apply incoming cloud updates to local state safely without data loss
-    const applyIncomingState = (incoming: any, specificNotification?: any, source?: string) => {
+    // Authoritative Firestore state applier (always enforces persistent tombstones)
+    const applyFirestoreState = (incoming: any, specificNotification?: any) => {
       if (!incoming || !isMounted) return;
 
-      const incomingTimestamp = Number(incoming.updatedAt || incoming.timestamp || 0);
+      const mergedTombstones = mergeTombstones(tombstonesRef.current, {
+        teamIds: Array.isArray(incoming.deletedTeamIds) ? incoming.deletedTeamIds : [],
+        tournamentIds: Array.isArray(incoming.deletedTournamentIds) ? incoming.deletedTournamentIds : [],
+        matchIds: Array.isArray(incoming.deletedMatchIds) ? incoming.deletedMatchIds : [],
+      });
+      tombstonesRef.current = mergedTombstones;
+      saveLocalTombstones(mergedTombstones);
 
-      // If incoming payload is older than what we already know from a recent write/sync, ignore older peer state
-      if (source !== 'firestore' && incomingTimestamp > 0 && lastStateTimestampRef.current > 0) {
-        if (incomingTimestamp < lastStateTimestampRef.current - 1500) {
-          return;
-        }
+      if (typeof incoming.revision === 'number') {
+        serverRevisionRef.current = Math.max(serverRevisionRef.current, incoming.revision);
       }
+      hasConfirmedCloudLoadRef.current = true;
 
+      const incomingTimestamp = Number(incoming.updatedAt || incoming.timestamp || 0);
       if (incomingTimestamp > 0) {
         lastStateTimestampRef.current = Math.max(lastStateTimestampRef.current, incomingTimestamp);
         try {
@@ -534,92 +700,37 @@ export default function App() {
         } catch {}
       }
 
-      if (Array.isArray(incoming.tournaments)) {
-        setTournaments(prevTours => {
-          let mergedTours: Tournament[];
-          if (source === 'firestore') {
-            mergedTours = incoming.tournaments;
-          } else {
-            // Non-destructive merge: preserve user-created tournaments
-            const map = new Map<string, Tournament>(prevTours.map(t => [t.id, t]));
-            incoming.tournaments.forEach((inTour: Tournament) => {
-              const existing = map.get(inTour.id);
-              if (existing && existing.logoUrl && !inTour.logoUrl) {
-                map.set(inTour.id, { ...existing, ...inTour, logoUrl: existing.logoUrl });
-              } else {
-                map.set(inTour.id, { ...(existing || {} as Tournament), ...inTour });
-              }
-            });
-            mergedTours = Array.from(map.values());
-          }
-          try {
-            localStorage.setItem('playgol_tournaments_cache', JSON.stringify(mergedTours));
-          } catch {}
-          return mergedTours;
-        });
-      }
+      const rawTeams = Array.isArray(incoming.teams) ? (incoming.teams as Team[]) : latestTeamsRef.current;
+      const rawTours = Array.isArray(incoming.tournaments) ? (incoming.tournaments as Tournament[]) : latestTournamentsRef.current;
+      const rawMatches = Array.isArray(incoming.matches) ? (incoming.matches as Match[]) : latestMatchesRef.current;
 
-      if (Array.isArray(incoming.teams)) {
-        setTeams(prevTeams => {
-          let mergedTeams: Team[];
-          if (source === 'firestore') {
-            mergedTeams = incoming.teams;
-          } else {
-            // Non-destructive merge: preserve user-created clubs
-            const map = new Map<string, Team>(prevTeams.map(t => [t.id, t]));
-            incoming.teams.forEach((inTeam: Team) => {
-              const existing = map.get(inTeam.id);
-              if (existing && existing.logoUrl && !inTeam.logoUrl) {
-                map.set(inTeam.id, { ...existing, ...inTeam, logoUrl: existing.logoUrl });
-              } else {
-                map.set(inTeam.id, { ...(existing || {} as Team), ...inTeam });
-              }
-            });
-            mergedTeams = Array.from(map.values());
-          }
-          try {
-            localStorage.setItem('playgol_teams_cache', JSON.stringify(mergedTeams));
-          } catch {}
-          return mergedTeams;
-        });
-      }
+      const sanitized = sanitizeWithTombstones(rawTeams, rawTours, rawMatches, mergedTombstones);
 
-      if (Array.isArray(incoming.matches)) {
-        setMatches(prevMatches => {
-          let mergedMatches: Match[];
-          if (source === 'firestore') {
-            const incomingIds = new Set(incoming.matches.map((m: Match) => m.id));
-            const pendingLocalMatches = prevMatches.filter(m => !incomingIds.has(m.id) && (m.id.startsWith('m-') || m.id.startsWith('match-')));
-            mergedMatches = [...incoming.matches, ...pendingLocalMatches];
-          } else {
-            // Non-destructive merge: preserve updated match scores
-            const map = new Map<string, Match>(prevMatches.map(m => [m.id, m]));
-            incoming.matches.forEach((inMatch: Match) => {
-              const existing = map.get(inMatch.id);
-              if (existing && existing.played && !inMatch.played) {
-                map.set(inMatch.id, existing);
-              } else {
-                map.set(inMatch.id, inMatch);
-              }
-            });
-            mergedMatches = Array.from(map.values());
-          }
-          latestMatchesRef.current = mergedMatches;
-          try {
-            localStorage.setItem('playgol_matches_cache', JSON.stringify(mergedMatches));
-          } catch {}
-          return mergedMatches;
-        });
-      }
+      latestTournamentsRef.current = sanitized.tournaments;
+      setTournaments(sanitized.tournaments);
+      try {
+        localStorage.setItem('playgol_tournaments_cache', JSON.stringify(sanitized.tournaments));
+      } catch {}
+
+      latestTeamsRef.current = sanitized.teams;
+      setTeams(sanitized.teams);
+      try {
+        localStorage.setItem('playgol_teams_cache', JSON.stringify(sanitized.teams));
+      } catch {}
+
+      latestMatchesRef.current = sanitized.matches;
+      setMatches(sanitized.matches);
+      try {
+        localStorage.setItem('playgol_matches_cache', JSON.stringify(sanitized.matches));
+      } catch {}
 
       if (Array.isArray(incoming.notifications)) {
         const sorted = [...incoming.notifications].sort((a: any, b: any) => b.timestamp - a.timestamp);
-        
-        // Trigger floating Cloud Toast and native browser notification on new incoming updates
+
         if (!isFirstNotifLoadRef.current && (sorted.length > 0 || specificNotification)) {
           const newItems = sorted.filter((n: any) => !previousNotifIdsRef.current.has(n.id));
           const notifToShow = specificNotification || (newItems.length > 0 ? newItems[0] : null);
-          
+
           if (notifToShow) {
             setActiveCloudNotif(notifToShow);
 
@@ -638,80 +749,154 @@ export default function App() {
         }
 
         previousNotifIdsRef.current = new Set(sorted.map((n: any) => n.id));
+        latestNotificationsRef.current = sorted;
         setNotifications(sorted);
       }
       setIsLoading(false);
     };
 
-    // 1. PRIMARY CLOUD PERSISTENCE: Real-time Firestore Master Snapshot Listener
-    let hasInitializedFirestoreSeed = false;
+    // 1. PRIMARY CLOUD PERSISTENCE: Real-time Firestore Master Snapshot Listener (Single Source of Truth)
+    let hasAttemptedServerInitCheck = false;
     const unsubscribeFirestore = onSnapshot(
       doc(db, 'app_state', 'main'),
-      (docSnap) => {
+      async (docSnap) => {
         if (!isMounted) return;
+        const isFromCache = docSnap.metadata.fromCache;
+        const hasPendingWrites = docSnap.metadata.hasPendingWrites;
         if (docSnap.exists()) {
+          // Protect in-flight local transactions from being visually overwritten by an older snapshot
+          if ((isTransactionFlushRunningRef.current || pendingCloudOpsRef.current.length > 0) && !hasPendingWrites) {
+            return;
+          }
           const data = docSnap.data();
+          const incomingRevision = typeof data?.revision === 'number' ? data.revision : null;
+          if (
+            incomingRevision !== null &&
+            serverRevisionRef.current > 0 &&
+            incomingRevision < serverRevisionRef.current &&
+            !hasPendingWrites
+          ) {
+            return;
+          }
+          if (
+            data &&
+            incomingRevision === null &&
+            data.updatedAt &&
+            lastLocalMutationAtRef.current > 0 &&
+            Number(data.updatedAt) < lastLocalMutationAtRef.current &&
+            !hasPendingWrites
+          ) {
+            return;
+          }
           if (data && (Array.isArray(data.tournaments) || Array.isArray(data.teams))) {
-            applyIncomingState({
+            applyFirestoreState({
               teams: data.teams || [],
               tournaments: data.tournaments || [],
               matches: data.matches || [],
               notifications: data.notifications || [],
+              deletedTeamIds: data.deletedTeamIds || [],
+              deletedTournamentIds: data.deletedTournamentIds || [],
+              deletedMatchIds: data.deletedMatchIds || [],
+              revision: data.revision,
               updatedAt: data.updatedAt || Date.now()
-            }, data.lastNotification, 'firestore');
+            }, data.lastNotification);
           }
-        } else if (!hasInitializedFirestoreSeed) {
-          hasInitializedFirestoreSeed = true;
-          // Seed Firestore with initial state ONLY on brand new unseeded database
-          const seedPayload = {
-            teams: cleanForFirestore(teams),
-            tournaments: cleanForFirestore(tournaments),
-            matches: cleanForFirestore(matches),
-            notifications: [],
-            updatedAt: Date.now()
-          };
-          setDoc(doc(db, 'app_state', 'main'), seedPayload).catch(err => {
-            console.warn("Firestore seed initial error:", err);
-          });
+        } else if (!isFromCache && !hasAttemptedServerInitCheck) {
+          // Double-check directly against the server so an offline/stale cache miss NEVER wipes cloud data
+          hasAttemptedServerInitCheck = true;
+          try {
+            const serverSnap = await getDocFromServer(doc(db, 'app_state', 'main'));
+            if (!isMounted) return;
+            if (serverSnap.exists()) {
+              const sData = serverSnap.data();
+              applyFirestoreState({
+                teams: sData.teams || [],
+                tournaments: sData.tournaments || [],
+                matches: sData.matches || [],
+                notifications: sData.notifications || [],
+                deletedTeamIds: sData.deletedTeamIds || [],
+                deletedTournamentIds: sData.deletedTournamentIds || [],
+                deletedMatchIds: sData.deletedMatchIds || [],
+                revision: sData.revision,
+                updatedAt: sData.updatedAt || Date.now()
+              }, sData.lastNotification);
+            } else {
+              await runTransaction(db, async (tx) => {
+                const checkSnap = await tx.get(doc(db, 'app_state', 'main'));
+                if (!checkSnap.exists()) {
+                  tx.set(doc(db, 'app_state', 'main'), {
+                    teams: [],
+                    tournaments: [],
+                    matches: [],
+                    notifications: [],
+                    lastNotification: null,
+                    updatedAt: Date.now(),
+                    revision: 0,
+                    deletedTeamIds: capIdList(tombstonesRef.current.teamIds, 500),
+                    deletedTournamentIds: capIdList(tombstonesRef.current.tournamentIds, 500),
+                    deletedMatchIds: capIdList(tombstonesRef.current.matchIds, 1500),
+                    appliedOpIds: []
+                  });
+                }
+              });
+              applyFirestoreState({
+                teams: [],
+                tournaments: [],
+                matches: [],
+                notifications: [],
+                revision: 0,
+                updatedAt: Date.now()
+              });
+            }
+          } catch (seedErr) {
+            handleFirestoreError(seedErr, OperationType.GET, 'app_state/main');
+            setIsLoading(false);
+          }
+        } else {
+          setIsLoading(false);
         }
       },
       (err) => {
-        console.warn("Firestore onSnapshot error:", err);
+        handleFirestoreError(err, OperationType.GET, 'app_state/main');
+        setIsLoading(false);
       }
     );
 
-    // 2. Realtime Action Listener (Sub-15ms direct action delta updates)
+    // Flush any pending offline operations stored in localStorage
+    if (pendingCloudOpsRef.current.length > 0) {
+      setTimeout(() => {
+        if (isMounted) flushCloudOps();
+      }, 600);
+    }
+
+    const handleOnlineFlush = () => {
+      if (pendingCloudOpsRef.current.length > 0) {
+        flushCloudOps();
+      }
+    };
+    window.addEventListener('online', handleOnlineFlush);
+    retryOpsInterval = setInterval(() => {
+      if (pendingCloudOpsRef.current.length > 0 && !isTransactionFlushRunningRef.current && navigator.onLine) {
+        flushCloudOps();
+      }
+    }, 8000);
+
+    // 2. Realtime Action Listener (Sub-50ms live delta updates across devices — strictly obeys tombstones)
     const unsubRealtimeAction = realtimeSync.subscribeAction((action: RealtimeAction) => {
       if (!isMounted || !action) return;
+
+      const curTombstones = tombstonesRef.current;
+      const deadTeams = new Set(curTombstones.teamIds);
+      const deadTours = new Set(curTombstones.tournamentIds);
+      const deadMatches = new Set(curTombstones.matchIds);
 
       lastStateTimestampRef.current = Date.now();
       try {
         localStorage.setItem('playgol_last_updated', String(lastStateTimestampRef.current));
       } catch {}
 
-      if (action.type === 'REQUEST_SYNC') {
-        setTournaments(currTours => {
-          if (currTours.length > 0) {
-            setTeams(currTeams => {
-              setMatches(currMatches => {
-                realtimeSync.publishState({
-                  teams: currTeams,
-                  tournaments: currTours,
-                  matches: currMatches,
-                  notifications: [],
-                  timestamp: Date.now()
-                });
-                return currMatches;
-              });
-              return currTeams;
-            });
-          }
-          return currTours;
-        });
-        return;
-      }
-
       if (action.type === 'MATCH_SCORE_UPDATE') {
+        if (deadMatches.has(action.matchId) || (action.tournamentId && deadTours.has(action.tournamentId))) return;
         setMatches(prevMatches => {
           let updated = prevMatches.map(m => {
             if (m.id === action.matchId) {
@@ -729,83 +914,154 @@ export default function App() {
           if (action.tournamentId) {
             updated = autoAdvanceLlaves(action.tournamentId, updated);
           }
-          try { localStorage.setItem('playgol_matches_cache', JSON.stringify(updated)); } catch {}
-          return updated;
+          const cleaned = sanitizeWithTombstones(latestTeamsRef.current, latestTournamentsRef.current, updated, tombstonesRef.current).matches;
+          latestMatchesRef.current = cleaned;
+          try { localStorage.setItem('playgol_matches_cache', JSON.stringify(cleaned)); } catch {}
+          return cleaned;
         });
       } else if (action.type === 'MATCHES_UPDATE') {
+        if (action.tournamentId && deadTours.has(action.tournamentId)) return;
         setMatches(prevMatches => {
-          const updateMap = new Map(action.matches.map((m: any) => [m.id, m]));
+          const validIncoming = (action.matches || []).filter(
+            (m: any) =>
+              m &&
+              !deadMatches.has(m.id) &&
+              !deadTours.has(m.tournamentId) &&
+              (!m.teamAId || !deadTeams.has(m.teamAId)) &&
+              (!m.teamBId || !deadTeams.has(m.teamBId))
+          );
+          const updateMap = new Map(validIncoming.map((m: any) => [m.id, m]));
           let updated = prevMatches.map(m => updateMap.get(m.id) || m);
-          action.matches.forEach((m: any) => {
+          validIncoming.forEach((m: any) => {
             if (!updated.some(um => um.id === m.id)) updated.push(m);
           });
           if (action.tournamentId) {
             updated = autoAdvanceLlaves(action.tournamentId, updated);
           }
-          try { localStorage.setItem('playgol_matches_cache', JSON.stringify(updated)); } catch {}
-          return updated;
+          const cleaned = sanitizeWithTombstones(latestTeamsRef.current, latestTournamentsRef.current, updated, tombstonesRef.current).matches;
+          latestMatchesRef.current = cleaned;
+          try { localStorage.setItem('playgol_matches_cache', JSON.stringify(cleaned)); } catch {}
+          return cleaned;
         });
       } else if (action.type === 'MATCH_ADD') {
+        const m = action.match;
+        if (!m || deadMatches.has(m.id) || deadTours.has(m.tournamentId) || (m.teamAId && deadTeams.has(m.teamAId)) || (m.teamBId && deadTeams.has(m.teamBId))) {
+          return;
+        }
         setMatches(prev => {
-          if (prev.some(m => m.id === action.match.id)) return prev;
-          const updated = [...prev, action.match];
+          if (prev.some(existingM => existingM.id === m.id)) return prev;
+          const updated = [...prev, m];
+          latestMatchesRef.current = updated;
           try { localStorage.setItem('playgol_matches_cache', JSON.stringify(updated)); } catch {}
           return updated;
         });
       } else if (action.type === 'MATCH_DELETE') {
+        tombstonesRef.current = mergeTombstones(tombstonesRef.current, { matchIds: [action.matchId] });
+        saveLocalTombstones(tombstonesRef.current);
         setMatches(prev => {
           const updated = prev.filter(m => m.id !== action.matchId);
+          latestMatchesRef.current = updated;
           try { localStorage.setItem('playgol_matches_cache', JSON.stringify(updated)); } catch {}
           return updated;
         });
       } else if (action.type === 'TOURNAMENT_CREATE') {
+        if (!action.tournament || deadTours.has(action.tournament.id)) return;
+        const cleanTour = sanitizeWithTombstones(latestTeamsRef.current, [action.tournament], [], tombstonesRef.current).tournaments[0];
+        if (!cleanTour) return;
         setTournaments(prev => {
-          if (prev.some(t => t.id === action.tournament.id)) return prev;
-          const updated = [action.tournament, ...prev];
+          if (prev.some(t => t.id === cleanTour.id)) return prev;
+          const updated = [cleanTour, ...prev];
+          latestTournamentsRef.current = updated;
           try { localStorage.setItem('playgol_tournaments_cache', JSON.stringify(updated)); } catch {}
           return updated;
         });
         if (action.matches && action.matches.length > 0) {
           setMatches(prev => {
-            const updated = [...prev, ...action.matches!];
+            const existingIds = new Set(prev.map(m => m.id));
+            const newM = sanitizeWithTombstones(latestTeamsRef.current, latestTournamentsRef.current, action.matches!, tombstonesRef.current).matches
+              .filter((m: any) => !existingIds.has(m.id));
+            const updated = [...prev, ...newM];
+            latestMatchesRef.current = updated;
             try { localStorage.setItem('playgol_matches_cache', JSON.stringify(updated)); } catch {}
             return updated;
           });
         }
       } else if (action.type === 'TOURNAMENT_UPDATE') {
+        if (!action.tournament || deadTours.has(action.tournament.id)) return;
+        const cleanTour = sanitizeWithTombstones(latestTeamsRef.current, [action.tournament], [], tombstonesRef.current).tournaments[0];
+        if (!cleanTour) return;
         setTournaments(prev => {
-          const updated = prev.map(t => t.id === action.tournament.id ? action.tournament : t);
+          const updated = prev.map(t => t.id === cleanTour.id ? cleanTour : t);
+          latestTournamentsRef.current = updated;
           try { localStorage.setItem('playgol_tournaments_cache', JSON.stringify(updated)); } catch {}
           return updated;
         });
       } else if (action.type === 'TOURNAMENT_DELETE') {
+        const removedMatchIds = latestMatchesRef.current
+          .filter(m => m.tournamentId === action.tournamentId)
+          .map(m => m.id);
+        tombstonesRef.current = mergeTombstones(tombstonesRef.current, {
+          tournamentIds: [action.tournamentId],
+          matchIds: removedMatchIds
+        });
+        saveLocalTombstones(tombstonesRef.current);
         setTournaments(prev => {
           const updated = prev.filter(t => t.id !== action.tournamentId);
+          latestTournamentsRef.current = updated;
           try { localStorage.setItem('playgol_tournaments_cache', JSON.stringify(updated)); } catch {}
           return updated;
         });
         setMatches(prev => {
           const updated = prev.filter(m => m.tournamentId !== action.tournamentId);
+          latestMatchesRef.current = updated;
           try { localStorage.setItem('playgol_matches_cache', JSON.stringify(updated)); } catch {}
           return updated;
         });
       } else if (action.type === 'TEAM_CREATE') {
+        if (!action.team || deadTeams.has(action.team.id)) return;
         setTeams(prev => {
           if (prev.some(t => t.id === action.team.id)) return prev;
           const updated = [...prev, action.team];
+          latestTeamsRef.current = updated;
           try { localStorage.setItem('playgol_teams_cache', JSON.stringify(updated)); } catch {}
           return updated;
         });
       } else if (action.type === 'TEAM_UPDATE') {
+        if (!action.team || deadTeams.has(action.team.id)) return;
         setTeams(prev => {
           const updated = prev.map(t => t.id === action.team.id ? action.team : t);
+          latestTeamsRef.current = updated;
           try { localStorage.setItem('playgol_teams_cache', JSON.stringify(updated)); } catch {}
           return updated;
         });
       } else if (action.type === 'TEAM_DELETE') {
+        const removedMatchIds = latestMatchesRef.current
+          .filter(m => m.teamAId === action.teamId || m.teamBId === action.teamId)
+          .map(m => m.id);
+        tombstonesRef.current = mergeTombstones(tombstonesRef.current, {
+          teamIds: [action.teamId],
+          matchIds: removedMatchIds
+        });
+        saveLocalTombstones(tombstonesRef.current);
         setTeams(prev => {
           const updated = prev.filter(t => t.id !== action.teamId);
+          latestTeamsRef.current = updated;
           try { localStorage.setItem('playgol_teams_cache', JSON.stringify(updated)); } catch {}
+          return updated;
+        });
+        setTournaments(prev => {
+          const updated = prev.map(t => ({
+            ...t,
+            teams: t.teams.filter(tt => tt.teamId !== action.teamId)
+          }));
+          latestTournamentsRef.current = updated;
+          try { localStorage.setItem('playgol_tournaments_cache', JSON.stringify(updated)); } catch {}
+          return updated;
+        });
+        setMatches(prev => {
+          const updated = prev.filter(m => m.teamAId !== action.teamId && m.teamBId !== action.teamId);
+          latestMatchesRef.current = updated;
+          try { localStorage.setItem('playgol_matches_cache', JSON.stringify(updated)); } catch {}
           return updated;
         });
       }
@@ -819,25 +1075,26 @@ export default function App() {
           tournamentId: (action as any).tournamentId
         };
         setActiveCloudNotif(notifObj);
-        setNotifications(prev => [notifObj, ...prev.filter(n => n.id !== notifObj.id)].slice(0, 50));
-      }
-    });
-
-    // 3. Realtime MQTT listener (Instant sub-100ms real-time 1:1 cross-device sync)
-    const unsubRealtimeState = realtimeSync.subscribeState((payload: SyncPayload) => {
-      if (isMounted && payload) {
-        applyIncomingState(payload, payload.notification, 'mqtt');
+        setNotifications(prev => {
+          const next = [notifObj, ...prev.filter(n => n.id !== notifObj.id)].slice(0, 30);
+          latestNotificationsRef.current = next;
+          return next;
+        });
       }
     });
 
     const unsubRealtimeNotif = realtimeSync.subscribeNotif((notif: any) => {
       if (isMounted && notif) {
         setActiveCloudNotif(notif);
-        setNotifications(prev => [notif, ...prev.filter(n => n.id !== notif.id)].slice(0, 50));
+        setNotifications(prev => {
+          const next = [notif, ...prev.filter(n => n.id !== notif.id)].slice(0, 30);
+          latestNotificationsRef.current = next;
+          return next;
+        });
       }
     });
 
-    // 4. Real-time Server-Sent Events (SSE) stream for dual backup sync
+    // 3. SSE listener solely for live notifications (never overwrites Firestore teams/tournaments/matches)
     const connectSSE = () => {
       if (typeof EventSource === 'undefined') return;
       try {
@@ -847,8 +1104,8 @@ export default function App() {
         eventSource.onmessage = (event) => {
           try {
             const payload = JSON.parse(event.data);
-            if (payload && payload.state) {
-              applyIncomingState(payload.state, payload.notification, 'sse');
+            if (payload && payload.notification && isMounted) {
+              setActiveCloudNotif(payload.notification);
             }
           } catch (e) {}
         };
@@ -859,12 +1116,10 @@ export default function App() {
             eventSource = null;
           }
           if (isMounted) {
-            setTimeout(connectSSE, 5000);
+            setTimeout(connectSSE, 10000);
           }
         };
-      } catch (e) {
-        console.warn("SSE connection notice:", e);
-      }
+      } catch (e) {}
     };
 
     connectSSE();
@@ -874,8 +1129,9 @@ export default function App() {
       unsubscribeAuth();
       unsubscribeFirestore();
       unsubRealtimeAction();
-      unsubRealtimeState();
       unsubRealtimeNotif();
+      window.removeEventListener('online', handleOnlineFlush);
+      if (retryOpsInterval) clearInterval(retryOpsInterval);
       if (eventSource) {
         eventSource.close();
       }
@@ -883,7 +1139,12 @@ export default function App() {
   }, []);
 
   // --- AUTOMATIC KNOCKOUT PROGRESSION (AUTO LLAVES ADVANCEMENT) ---
-  const autoAdvanceLlaves = (currentTourId: string, currentMatches: Match[]): Match[] => {
+  const autoAdvanceLlaves = (
+    currentTourId: string,
+    currentMatches: Match[],
+    currentTournaments: Tournament[] = latestTournamentsRef.current,
+    currentTeams: Team[] = latestTeamsRef.current
+  ): Match[] => {
     const tourLlaves = currentMatches.filter(m => m.tournamentId === currentTourId && m.isLlave === true);
     if (tourLlaves.length === 0) return currentMatches;
 
@@ -896,14 +1157,14 @@ export default function App() {
         let newA = m.teamAId;
         let newB = m.teamBId;
         if (m.sourceA) {
-          const resA = resolveBracketSource(currentTourId, m.sourceA);
+          const resA = resolveBracketSource(currentTourId, m.sourceA, updatedMatches, currentTournaments, currentTeams);
           if (resA.teamId && resA.teamId !== m.teamAId) {
             newA = resA.teamId;
             changed = true;
           }
         }
         if (m.sourceB) {
-          const resB = resolveBracketSource(currentTourId, m.sourceB);
+          const resB = resolveBracketSource(currentTourId, m.sourceB, updatedMatches, currentTournaments, currentTeams);
           if (resB.teamId && resB.teamId !== m.teamBId) {
             newB = resB.teamId;
             changed = true;
@@ -1048,106 +1309,389 @@ export default function App() {
     }
 
     if (changed) {
-      return autoAdvanceLlaves(currentTourId, updatedMatches);
+      return autoAdvanceLlaves(currentTourId, updatedMatches, currentTournaments, currentTeams);
     }
 
     return updatedMatches;
   };
 
-  // --- SERIALIZED & THROTTLED FIRESTORE WRITE STREAM MANAGER ---
-  const pendingFirestorePayloadRef = useRef<any>(null);
-  const isFirestoreSavingRef = useRef<boolean>(false);
-  const firestoreDebounceTimerRef = useRef<any>(null);
-
-  const executeQueuedFirestoreSave = async () => {
-    if (isFirestoreSavingRef.current || !pendingFirestorePayloadRef.current) {
-      return;
+  // --- ATOMIC TRANSACTIONAL FIRESTORE CLOUD SYNC ENGINE (ANTI-LOSS & ANTI-RESURRECTION) ---
+  const flushCloudOps = async (): Promise<boolean> => {
+    if (isTransactionFlushRunningRef.current || pendingCloudOpsRef.current.length === 0) {
+      return false;
     }
-    const currentPending = pendingFirestorePayloadRef.current || {};
-    pendingFirestorePayloadRef.current = null;
-    isFirestoreSavingRef.current = true;
 
-    const payloadToSave = {
-      teams: cleanForFirestore(latestTeamsRef.current),
-      tournaments: cleanForFirestore(latestTournamentsRef.current),
-      matches: cleanForFirestore(latestMatchesRef.current),
-      notifications: notifications,
-      updatedAt: Date.now(),
-      ...currentPending
-    };
+    const batchOps = [...pendingCloudOpsRef.current];
+    isTransactionFlushRunningRef.current = true;
+    const batchOpIds = new Set(batchOps.map(o => o.opId));
 
     try {
-      await setDoc(doc(db, 'app_state', 'main'), payloadToSave, { merge: true });
+      const resultPayload = await runTransaction(db, async (transaction) => {
+        const mainRef = doc(db, 'app_state', 'main');
+        const backupRef = doc(db, 'app_state', 'backup');
+        const serverSnap = await transaction.get(mainRef);
+
+        const serverData: any = serverSnap.exists()
+          ? serverSnap.data()
+          : {
+              teams: [],
+              tournaments: [],
+              matches: [],
+              notifications: [],
+              lastNotification: null,
+              revision: 0,
+              deletedTeamIds: [],
+              deletedTournamentIds: [],
+              deletedMatchIds: [],
+              appliedOpIds: []
+            };
+
+        const preTeams: Team[] = Array.isArray(serverData.teams) ? serverData.teams : [];
+        const preTours: Tournament[] = Array.isArray(serverData.tournaments) ? serverData.tournaments : [];
+        const preMatches: Match[] = Array.isArray(serverData.matches) ? serverData.matches : [];
+        const preNotifs: AppNotification[] = Array.isArray(serverData.notifications) ? serverData.notifications : [];
+
+        let nextTeams: Team[] = [...preTeams];
+        let nextTours: Tournament[] = [...preTours];
+        let nextMatches: Match[] = [...preMatches];
+        let nextNotifs: AppNotification[] = [...preNotifs];
+        let nextLastNotif: AppNotification | null = serverData.lastNotification || null;
+
+        let nextTombstones = mergeTombstones(tombstonesRef.current, {
+          teamIds: Array.isArray(serverData.deletedTeamIds) ? serverData.deletedTeamIds : [],
+          tournamentIds: Array.isArray(serverData.deletedTournamentIds) ? serverData.deletedTournamentIds : [],
+          matchIds: Array.isArray(serverData.deletedMatchIds) ? serverData.deletedMatchIds : [],
+        });
+
+        const appliedList: string[] = Array.isArray(serverData.appliedOpIds) ? [...serverData.appliedOpIds] : [];
+        const appliedSet = new Set(appliedList);
+        const touchedTourIds = new Set<string>();
+        let hadExplicitDestructiveOrImport = false;
+        let shouldWriteBackup = false;
+
+        for (const op of batchOps) {
+          if (appliedSet.has(op.opId)) {
+            continue;
+          }
+          appliedSet.add(op.opId);
+          appliedList.push(op.opId);
+
+          if (op.type === 'UPSERT_TEAM') {
+            if (!nextTombstones.teamIds.includes(op.team.id)) {
+              const idx = nextTeams.findIndex(t => t.id === op.team.id);
+              if (idx >= 0) nextTeams[idx] = op.team;
+              else nextTeams.push(op.team);
+            }
+          } else if (op.type === 'DELETE_TEAM') {
+            hadExplicitDestructiveOrImport = true;
+            shouldWriteBackup = true;
+            const removedMatchIds = nextMatches
+              .filter(m => m.teamAId === op.teamId || m.teamBId === op.teamId)
+              .map(m => m.id);
+            nextTombstones = mergeTombstones(nextTombstones, {
+              teamIds: [op.teamId],
+              matchIds: removedMatchIds
+            });
+            nextTeams = nextTeams.filter(t => t.id !== op.teamId);
+            nextTours = nextTours.map(tour => ({
+              ...tour,
+              teams: (tour.teams || []).filter(tt => tt.teamId !== op.teamId)
+            }));
+            nextMatches = nextMatches.filter(m => m.teamAId !== op.teamId && m.teamBId !== op.teamId);
+          } else if (op.type === 'UPSERT_TOURNAMENT') {
+            if (!nextTombstones.tournamentIds.includes(op.tournament.id)) {
+              const idx = nextTours.findIndex(t => t.id === op.tournament.id);
+              if (idx >= 0) nextTours[idx] = op.tournament;
+              else nextTours.push(op.tournament);
+            }
+          } else if (op.type === 'DELETE_TOURNAMENT') {
+            hadExplicitDestructiveOrImport = true;
+            shouldWriteBackup = true;
+            const removedMatchIds = nextMatches
+              .filter(m => m.tournamentId === op.tournamentId)
+              .map(m => m.id);
+            nextTombstones = mergeTombstones(nextTombstones, {
+              tournamentIds: [op.tournamentId],
+              matchIds: removedMatchIds
+            });
+            nextTours = nextTours.filter(t => t.id !== op.tournamentId);
+            nextMatches = nextMatches.filter(m => m.tournamentId !== op.tournamentId);
+          } else if (op.type === 'ADD_MATCH') {
+            if (op.updatedTournament && !nextTombstones.tournamentIds.includes(op.updatedTournament.id)) {
+              const tIdx = nextTours.findIndex(t => t.id === op.updatedTournament!.id);
+              if (tIdx >= 0) nextTours[tIdx] = op.updatedTournament;
+              else nextTours.push(op.updatedTournament);
+            }
+            if (!nextTombstones.matchIds.includes(op.match.id) && !nextTombstones.tournamentIds.includes(op.match.tournamentId)) {
+              if (!nextMatches.some(m => m.id === op.match.id)) {
+                nextMatches.push(op.match);
+              }
+              touchedTourIds.add(op.match.tournamentId);
+            }
+          } else if (op.type === 'UPSERT_MATCH') {
+            const upserts = [op.match, ...(op.extraMatches || [])];
+            for (const item of upserts) {
+              if (!nextTombstones.matchIds.includes(item.id) && !nextTombstones.tournamentIds.includes(item.tournamentId)) {
+                const mIdx = nextMatches.findIndex(m => m.id === item.id);
+                if (mIdx >= 0) nextMatches[mIdx] = item;
+                else nextMatches.push(item);
+                touchedTourIds.add(item.tournamentId);
+              }
+            }
+          } else if (op.type === 'ADD_MATCHES') {
+            for (const item of op.matches) {
+              if (!nextTombstones.matchIds.includes(item.id) && !nextTombstones.tournamentIds.includes(item.tournamentId)) {
+                const mIdx = nextMatches.findIndex(m => m.id === item.id);
+                if (mIdx >= 0) nextMatches[mIdx] = item;
+                else nextMatches.push(item);
+              }
+            }
+            touchedTourIds.add(op.tournamentId);
+          } else if (op.type === 'REPLACE_TOURNAMENT_MATCHES') {
+            if (op.updatedTournament && !nextTombstones.tournamentIds.includes(op.updatedTournament.id)) {
+              const tIdx = nextTours.findIndex(t => t.id === op.updatedTournament!.id);
+              if (tIdx >= 0) nextTours[tIdx] = op.updatedTournament;
+              else nextTours.push(op.updatedTournament);
+            }
+            const explicitRemoved = op.removedMatchIds || [];
+            if (explicitRemoved.length > 0) {
+              nextTombstones = mergeTombstones(nextTombstones, { matchIds: explicitRemoved });
+            }
+            const newIds = new Set(op.matches.map(m => m.id));
+            const deadIds = new Set(nextTombstones.matchIds);
+            if (op.targetRound) {
+              const autoRemoved = nextMatches
+                .filter(m => m.tournamentId === op.tournamentId && m.isLlave && m.round === op.targetRound && !newIds.has(m.id))
+                .map(m => m.id);
+              if (autoRemoved.length > 0) {
+                nextTombstones = mergeTombstones(nextTombstones, { matchIds: autoRemoved });
+                autoRemoved.forEach(id => deadIds.add(id));
+              }
+              nextMatches = [
+                ...nextMatches.filter(m => !(m.tournamentId === op.tournamentId && m.isLlave && m.round === op.targetRound)),
+                ...op.matches.filter(m => !deadIds.has(m.id))
+              ];
+            } else {
+              const autoRemoved = nextMatches
+                .filter(m => m.tournamentId === op.tournamentId && !newIds.has(m.id))
+                .map(m => m.id);
+              if (autoRemoved.length > 0 && explicitRemoved.length === 0) {
+                nextTombstones = mergeTombstones(nextTombstones, { matchIds: autoRemoved });
+                autoRemoved.forEach(id => deadIds.add(id));
+              }
+              nextMatches = [
+                ...nextMatches.filter(m => m.tournamentId !== op.tournamentId),
+                ...op.matches.filter(m => !deadIds.has(m.id))
+              ];
+            }
+            touchedTourIds.add(op.tournamentId);
+          } else if (op.type === 'DELETE_MATCH') {
+            nextTombstones = mergeTombstones(nextTombstones, { matchIds: [op.matchId] });
+            nextMatches = nextMatches.filter(m => m.id !== op.matchId);
+          } else if (op.type === 'SET_NOTIFICATIONS') {
+            nextNotifs = op.notifications.slice(0, 30);
+            nextLastNotif = op.lastNotification ?? null;
+          } else if (op.type === 'IMPORT_STATE') {
+            hadExplicitDestructiveOrImport = true;
+            shouldWriteBackup = true;
+            if (op.clearTombstonesForImported) {
+              const importedTeamSet = new Set(op.teams.map(t => t.id));
+              const importedTourSet = new Set(op.tournaments.map(t => t.id));
+              const importedMatchSet = new Set(op.matches.map(m => m.id));
+              nextTombstones = {
+                teamIds: nextTombstones.teamIds.filter(id => !importedTeamSet.has(id)),
+                tournamentIds: nextTombstones.tournamentIds.filter(id => !importedTourSet.has(id)),
+                matchIds: nextTombstones.matchIds.filter(id => !importedMatchSet.has(id))
+              };
+            }
+            nextTeams = [...op.teams];
+            nextTours = [...op.tournaments];
+            nextMatches = [...op.matches];
+          } else if (op.type === 'RESET_ALL') {
+            hadExplicitDestructiveOrImport = true;
+            shouldWriteBackup = true;
+            nextTombstones = mergeTombstones(nextTombstones, {
+              teamIds: preTeams.map(t => t.id),
+              tournamentIds: preTours.map(t => t.id),
+              matchIds: preMatches.map(m => m.id)
+            });
+            nextTeams = [];
+            nextTours = [];
+            nextMatches = [];
+            nextNotifs = [];
+            nextLastNotif = null;
+          }
+
+          if ('notification' in op && op.notification) {
+            nextNotifs = [
+              op.notification,
+              ...nextNotifs.filter(n => n.id !== op.notification!.id)
+            ].slice(0, 30);
+            nextLastNotif = op.notification;
+          }
+        }
+
+        // Auto-advance knockout progression on any touched tournaments
+        touchedTourIds.forEach(tourId => {
+          nextMatches = autoAdvanceLlaves(tourId, nextMatches, nextTours, nextTeams);
+        });
+
+        // Final tombstone enforcement
+        const finalSanitized = sanitizeWithTombstones(nextTeams, nextTours, nextMatches, nextTombstones);
+
+        // Anti-Wipe Safety Gate: non-destructive operations can NEVER wipe existing teams or tournaments
+        if (!hadExplicitDestructiveOrImport) {
+          if ((preTours.length > 0 && finalSanitized.tournaments.length === 0) ||
+              (preTeams.length > 0 && finalSanitized.teams.length === 0)) {
+            throw new Error('ANTI_WIPE_PROTECTION_BLOCKED');
+          }
+        }
+
+        const currentRev = typeof serverData.revision === 'number' ? serverData.revision : 0;
+        const nextRev = currentRev + 1;
+        const now = Date.now();
+
+        // Save automatic cloud backup before destructive mutations or when creating first backup
+        if ((shouldWriteBackup || !serverData.backupAt) && (preTeams.length > 0 || preTours.length > 0 || preMatches.length > 0)) {
+          transaction.set(backupRef, {
+            teams: cleanForFirestore(preTeams).slice(0, 200),
+            tournaments: cleanForFirestore(preTours).slice(0, 100),
+            matches: cleanForFirestore(preMatches).slice(0, 2000),
+            notifications: cleanForFirestore(preNotifs).slice(0, 30),
+            lastNotification: serverData.lastNotification ? cleanForFirestore(serverData.lastNotification) : null,
+            updatedAt: serverData.updatedAt || now,
+            revision: currentRev,
+            deletedTeamIds: capIdList(serverData.deletedTeamIds || [], 500),
+            deletedTournamentIds: capIdList(serverData.deletedTournamentIds || [], 500),
+            deletedMatchIds: capIdList(serverData.deletedMatchIds || [], 1500),
+            appliedOpIds: capIdList(serverData.appliedOpIds || [], 200),
+            backupAt: now
+          });
+        }
+
+        const mainPayload = {
+          teams: cleanForFirestore(finalSanitized.teams).slice(0, 200),
+          tournaments: cleanForFirestore(finalSanitized.tournaments).slice(0, 100),
+          matches: cleanForFirestore(finalSanitized.matches).slice(0, 2000),
+          notifications: cleanForFirestore(nextNotifs).slice(0, 30),
+          lastNotification: nextLastNotif ? cleanForFirestore(nextLastNotif) : null,
+          updatedAt: now,
+          revision: nextRev,
+          deletedTeamIds: capIdList(nextTombstones.teamIds, 500),
+          deletedTournamentIds: capIdList(nextTombstones.tournamentIds, 500),
+          deletedMatchIds: capIdList(nextTombstones.matchIds, 1500),
+          appliedOpIds: capIdList(appliedList, 200)
+        };
+
+        transaction.set(mainRef, mainPayload);
+        return { mainPayload, nextTombstones };
+      });
+
+      // Remove only the ops processed in this transaction (keep any ops queued while in-flight!)
+      pendingCloudOpsRef.current = pendingCloudOpsRef.current.filter(op => !batchOpIds.has(op.opId));
+      savePendingOps(pendingCloudOpsRef.current);
+
+      tombstonesRef.current = resultPayload.nextTombstones;
+      saveLocalTombstones(resultPayload.nextTombstones);
+      serverRevisionRef.current = Math.max(serverRevisionRef.current, resultPayload.mainPayload.revision);
+
+      // Sync central server mirror with authoritative result (non-blocking)
+      fetch(getApiUrl('/api/state'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          teams: resultPayload.mainPayload.teams,
+          tournaments: resultPayload.mainPayload.tournaments,
+          matches: resultPayload.mainPayload.matches,
+          notifications: resultPayload.mainPayload.notifications,
+          notification: resultPayload.mainPayload.lastNotification,
+          deletedTeamIds: resultPayload.mainPayload.deletedTeamIds,
+          deletedTournamentIds: resultPayload.mainPayload.deletedTournamentIds,
+          deletedMatchIds: resultPayload.mainPayload.deletedMatchIds
+        })
+      }).catch(() => {});
+
+      return true;
     } catch (err: any) {
-      console.warn("Firestore queued write notice:", err?.message || err);
-      if (!pendingFirestorePayloadRef.current) {
-        pendingFirestorePayloadRef.current = payloadToSave;
-      }
+      handleFirestoreError(err, OperationType.WRITE, 'app_state/main');
+      return false;
     } finally {
-      isFirestoreSavingRef.current = false;
-      if (pendingFirestorePayloadRef.current) {
-        setTimeout(executeQueuedFirestoreSave, 350);
+      isTransactionFlushRunningRef.current = false;
+      if (pendingCloudOpsRef.current.length > 0) {
+        setTimeout(() => {
+          flushCloudOps();
+        }, 1200);
       }
     }
   };
 
-  const queueFirestoreSave = (payload: any) => {
-    pendingFirestorePayloadRef.current = {
-      ...(pendingFirestorePayloadRef.current || {}),
-      ...payload
-    };
-    if (firestoreDebounceTimerRef.current) {
-      clearTimeout(firestoreDebounceTimerRef.current);
+  const queueCloudOp = (op: PendingCloudOp, immediate = false) => {
+    pendingCloudOpsRef.current = [...pendingCloudOpsRef.current, op];
+    savePendingOps(pendingCloudOpsRef.current);
+    if (transactionFlushTimerRef.current) {
+      clearTimeout(transactionFlushTimerRef.current);
     }
-    firestoreDebounceTimerRef.current = setTimeout(() => {
-      executeQueuedFirestoreSave();
-    }, 250);
+    if (immediate) {
+      flushCloudOps();
+    } else {
+      transactionFlushTimerRef.current = setTimeout(() => {
+        flushCloudOps();
+      }, 150);
+    }
   };
 
-  // --- SAVE PERSISTENCE & REAL-TIME 1:1 CLOUD BROADCAST ---
-  const saveState = async (
-    updatedTeams: Team[], 
-    updatedTournaments: Tournament[], 
+  // --- OPTIMISTIC LOCAL STATE + ATOMIC CLOUD COMMIT ---
+  const commitCloudMutation = (
+    op: PendingCloudOp,
+    updatedTeams: Team[],
+    updatedTournaments: Tournament[],
     updatedMatches: Match[],
     optionalNotifText?: string,
-    tournamentIdForNotif?: string
+    tournamentIdForNotif?: string,
+    extraTombstones?: Partial<TombstonesState>,
+    immediateFlush = false
   ) => {
+    if (extraTombstones) {
+      tombstonesRef.current = mergeTombstones(tombstonesRef.current, extraTombstones);
+      saveLocalTombstones(tombstonesRef.current);
+    }
+
     // Auto-advance any LLAVES in the tournament if a phase has been completed
     let processedMatches = [...updatedMatches];
     updatedTournaments.forEach(tour => {
-      processedMatches = autoAdvanceLlaves(tour.id, processedMatches);
+      processedMatches = autoAdvanceLlaves(tour.id, processedMatches, updatedTournaments, updatedTeams);
     });
 
-    // Recursively clean all collections for Firestore compatibility (removes undefined fields)
-    const cleanTeams = cleanForFirestore(updatedTeams) as Team[];
-    const cleanTournaments = cleanForFirestore(updatedTournaments) as Tournament[];
-    const cleanMatches = cleanForFirestore(processedMatches) as Match[];
+    const sanitized = sanitizeWithTombstones(
+      cleanForFirestore(updatedTeams) as Team[],
+      cleanForFirestore(updatedTournaments) as Tournament[],
+      cleanForFirestore(processedMatches) as Match[],
+      tombstonesRef.current
+    );
 
     const now = Date.now();
     lastStateTimestampRef.current = now;
+    lastLocalMutationAtRef.current = now;
     try {
       localStorage.setItem('playgol_last_updated', String(now));
     } catch {}
 
     // Snappy UI state updates locally
-    setTeams(cleanTeams);
-    setTournaments(cleanTournaments);
-    setMatches(cleanMatches);
+    latestTeamsRef.current = sanitized.teams;
+    latestTournamentsRef.current = sanitized.tournaments;
+    latestMatchesRef.current = sanitized.matches;
 
-    latestTeamsRef.current = cleanTeams;
-    latestTournamentsRef.current = cleanTournaments;
-    latestMatchesRef.current = cleanMatches;
+    setTeams(sanitized.teams);
+    setTournaments(sanitized.tournaments);
+    setMatches(sanitized.matches);
 
-    // Save to local cache immediately to prevent loss on refresh
     try {
-      localStorage.setItem('playgol_teams_cache', JSON.stringify(cleanTeams));
-      localStorage.setItem('playgol_tournaments_cache', JSON.stringify(cleanTournaments));
-      localStorage.setItem('playgol_matches_cache', JSON.stringify(cleanMatches));
+      localStorage.setItem('playgol_teams_cache', JSON.stringify(sanitized.teams));
+      localStorage.setItem('playgol_tournaments_cache', JSON.stringify(sanitized.tournaments));
+      localStorage.setItem('playgol_matches_cache', JSON.stringify(sanitized.matches));
     } catch {}
 
-    let updatedNotifs = notifications;
     let createdNotif: AppNotification | undefined;
-
     if (optionalNotifText) {
       createdNotif = {
         id: `notif-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
@@ -1155,46 +1699,18 @@ export default function App() {
         timestamp: Date.now(),
         tournamentId: tournamentIdForNotif
       };
-      updatedNotifs = [createdNotif, ...notifications].slice(0, 50);
+      const updatedNotifs = [createdNotif, ...latestNotificationsRef.current].slice(0, 30);
+      latestNotificationsRef.current = updatedNotifs;
       setNotifications(updatedNotifs);
+      realtimeSync.publishNotification(createdNotif);
     }
 
-    // 1. Instant sub-100ms 1:1 real-time sync broadcast over MQTT
-    realtimeSync.publishState({
-      teams: cleanTeams,
-      tournaments: cleanTournaments,
-      matches: cleanMatches,
-      notifications: updatedNotifs,
-      notification: createdNotif,
-      timestamp: Date.now()
-    });
+    const opWithNotif: PendingCloudOp =
+      createdNotif && op.type !== 'SET_NOTIFICATIONS' && op.type !== 'RESET_ALL'
+        ? { ...op, notification: createdNotif }
+        : op;
 
-    // 2. Sync state to Cloud Server backend and broadcast via SSE as backup
-    try {
-      await fetch(getApiUrl('/api/state'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ 
-          teams: cleanTeams, 
-          tournaments: cleanTournaments, 
-          matches: cleanMatches,
-          notifications: updatedNotifs,
-          notification: createdNotif
-        })
-      });
-    } catch (err) {
-      console.warn("Could not post state to cloud:", err);
-    }
-
-    // 3. Guaranteed Master State Cloud Persistence in Firestore via queued single-document stream
-    queueFirestoreSave({
-      teams: cleanTeams,
-      tournaments: cleanTournaments,
-      matches: cleanMatches,
-      notifications: updatedNotifs,
-      lastNotification: createdNotif || null,
-      updatedAt: Date.now()
-    });
+    queueCloudOp(opWithNotif, immediateFlush);
   };
 
   const sendNotification = async (text: string, tournamentId?: string) => {
@@ -1205,60 +1721,40 @@ export default function App() {
       tournamentId
     };
 
-    const updatedNotifications = [newNotif, ...notifications.filter(n => n.id !== newNotif.id)].slice(0, 50);
+    const updatedNotifications = [newNotif, ...latestNotificationsRef.current.filter(n => n.id !== newNotif.id)].slice(0, 30);
+    latestNotificationsRef.current = updatedNotifications;
     setNotifications(updatedNotifications);
     setActiveCloudNotif(newNotif);
 
-    // Instant broadcast via realtime MQTT
     realtimeSync.publishNotification(newNotif);
 
-    // Broadcast through Cloud Server SSE endpoint
-    try {
-      await fetch(getApiUrl('/api/notify'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ notification: newNotif })
-      });
-    } catch (err) {
-      console.warn("Error posting notification to cloud:", err);
-    }
+    fetch(getApiUrl('/api/notify'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ notification: newNotif })
+    }).catch(() => {});
 
-    // Queue in master state rather than unthrottled raw doc write
-    queueFirestoreSave({
+    lastLocalMutationAtRef.current = Date.now();
+    queueCloudOp({
+      opId: createOpId(),
+      type: 'SET_NOTIFICATIONS',
       notifications: updatedNotifications,
-      lastNotification: newNotif,
-      updatedAt: Date.now()
+      lastNotification: newNotif
     });
   };
 
   const handleClearAllNotifications = async () => {
+    lastLocalMutationAtRef.current = Date.now();
+    latestNotificationsRef.current = [];
     setNotifications([]);
     setActiveCloudNotif(null);
-    realtimeSync.publishState({
-      teams,
-      tournaments,
-      matches,
+
+    queueCloudOp({
+      opId: createOpId(),
+      type: 'SET_NOTIFICATIONS',
       notifications: [],
-      timestamp: Date.now()
-    });
-    try {
-      await fetch(getApiUrl('/api/state'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          teams,
-          tournaments,
-          matches,
-          notifications: []
-        })
-      });
-    } catch {}
-    
-    queueFirestoreSave({
-      notifications: [],
-      lastNotification: null,
-      updatedAt: Date.now()
-    });
+      lastNotification: null
+    }, true);
   };
 
   // --- LOGIN LOGIC ---
@@ -1269,43 +1765,21 @@ export default function App() {
       return;
     }
 
-    let targetEmail = '';
     let targetRole: 'admin' | 'visitor' = 'visitor';
     if (password === 'Admingol') {
-      targetEmail = 'admin@playgol.com';
       targetRole = 'admin';
     } else if (password === 'Visitagol') {
-      targetEmail = 'visitor@playgol.com';
       targetRole = 'visitor';
     } else {
       setLoginError('Contraseña incorrecta.');
       return;
     }
 
-    // Set local state and session storage immediately so login is guaranteed to succeed and show the app instantly!
     setRole(targetRole);
     sessionStorage.setItem('playgol_role', targetRole);
     setLoginError('');
-
-    // Always redirect to tournament list view upon login
     setActiveTab('tournaments');
     setSelectedTournamentId(null);
-
-    try {
-      // Background attempt to sign in to Firebase Auth
-      await signInWithEmailAndPassword(auth, targetEmail, password);
-    } catch (authErr: any) {
-      // Background attempt to register user if not found
-      if (authErr.code === 'auth/user-not-found' || authErr.code === 'auth/invalid-credential' || authErr.code === 'auth/invalid-email') {
-        try {
-          await createUserWithEmailAndPassword(auth, targetEmail, password);
-        } catch (createErr: any) {
-          console.log("Firebase Auth background registration info:", createErr.message || createErr);
-        }
-      } else {
-        console.log("Firebase Auth background sign-in info (falling back to local session):", authErr.message || authErr);
-      }
-    }
   };
 
   const handleLogout = async () => {
@@ -1388,12 +1862,18 @@ export default function App() {
     const updatedTour: Tournament = {
       ...editingTournament,
       name: editingTournament.name.trim(),
-      numGroups: editingTournament.type === 'GRUPOS' ? Number(editingTournament.numGroups || 2) : undefined,
+      numGroups: isGroupTournamentType(editingTournament.type)
+        ? (editingTournament.type === 'SISTEMA_SUIZO' ? 2 : Number(editingTournament.numGroups || 2))
+        : undefined,
       numTeams: (editingTournament.type === 'LIGA' || editingTournament.type === 'ELIMINACION_DIRECTA') ? Number(editingTournament.numTeams || 8) : undefined,
       faseFinalType: editingTournament.type === 'FASE_FINAL' ? editingTournament.faseFinalType : undefined,
     };
 
-    const updated = tournaments.map(t => {
+    const baseTeams = latestTeamsRef.current;
+    const baseTournaments = latestTournamentsRef.current;
+    const baseMatches = latestMatchesRef.current;
+
+    const updated = baseTournaments.map(t => {
       if (t.id === editingTournament.id) {
         return updatedTour;
       }
@@ -1408,7 +1888,14 @@ export default function App() {
       timestamp: Date.now()
     });
 
-    saveState(teams, updated, matches, notif, editingTournament.id);
+    commitCloudMutation(
+      { opId: createOpId(), type: 'UPSERT_TOURNAMENT', tournament: updatedTour },
+      baseTeams,
+      updated,
+      baseMatches,
+      notif,
+      editingTournament.id
+    );
     setEditingTournament(null);
   };
 
@@ -1421,7 +1908,11 @@ export default function App() {
       name: editingTeam.name.trim()
     };
 
-    const updated = teams.map(t => {
+    const baseTeams = latestTeamsRef.current;
+    const baseTournaments = latestTournamentsRef.current;
+    const baseMatches = latestMatchesRef.current;
+
+    const updated = baseTeams.map(t => {
       if (t.id === editingTeam.id) {
         return updatedClub;
       }
@@ -1436,7 +1927,13 @@ export default function App() {
       timestamp: Date.now()
     });
 
-    saveState(updated, tournaments, matches, notif);
+    commitCloudMutation(
+      { opId: createOpId(), type: 'UPSERT_TEAM', team: updatedClub },
+      updated,
+      baseTournaments,
+      baseMatches,
+      notif
+    );
     setEditingTeam(null);
   };
 
@@ -1465,42 +1962,62 @@ export default function App() {
       scoreB: null,
       played: false,
       round: (newMatchState.round || '').trim() || 'Fecha 1',
-      group: currentTour?.type === 'GRUPOS' ? newMatchState.group : undefined,
+      group: isGroupTournamentType(currentTour?.type) ? newMatchState.group : undefined,
       freeTeamId: newMatchState.freeTeamId || undefined,
       time: newMatchState.time?.trim() || undefined,
       venue: newMatchState.venue?.trim() || undefined
     };
 
-    // Auto-ensure selected teams are present in currentTour.teams
-    let updatedTours = tournaments;
-    if (currentTour) {
-      const tourTeams = currentTour.teams || [];
+    const baseTeams = latestTeamsRef.current;
+    const baseTournaments = latestTournamentsRef.current;
+    const baseMatches = latestMatchesRef.current;
+    const activeTour = baseTournaments.find(t => t.id === selectedTournamentId) || currentTour;
+
+    // Auto-ensure selected teams are present in activeTour.teams
+    let updatedTours = baseTournaments;
+    let updatedActiveTour: Tournament | undefined;
+    if (activeTour) {
+      const tourTeams = activeTour.teams || [];
       const hasA = tourTeams.some(tt => tt.teamId === newMatchState.teamAId);
       const hasB = tourTeams.some(tt => tt.teamId === newMatchState.teamBId);
       if (!hasA || !hasB) {
         const newTeams = [...tourTeams];
-        if (!hasA) newTeams.push({ teamId: newMatchState.teamAId, group: currentTour.type === 'GRUPOS' ? newMatchState.group : undefined });
-        if (!hasB) newTeams.push({ teamId: newMatchState.teamBId, group: currentTour.type === 'GRUPOS' ? newMatchState.group : undefined });
-        updatedTours = tournaments.map(t => t.id === currentTour.id ? { ...t, teams: newTeams } : t);
+        if (!hasA) newTeams.push({ teamId: newMatchState.teamAId, group: isGroupTournamentType(activeTour.type) ? newMatchState.group : undefined });
+        if (!hasB) newTeams.push({ teamId: newMatchState.teamBId, group: isGroupTournamentType(activeTour.type) ? newMatchState.group : undefined });
+        updatedActiveTour = { ...activeTour, teams: newTeams };
+        updatedTours = baseTournaments.map(t => t.id === activeTour.id ? updatedActiveTour! : t);
       }
+    }
+
+    const tour = updatedTours.find(t => t.id === selectedTournamentId);
+    const teamAName = baseTeams.find(t => t.id === newMatchState.teamAId)?.name || 'Equipo A';
+    const teamBName = baseTeams.find(t => t.id === newMatchState.teamBId)?.name || 'Equipo B';
+    const notifText = tour ? `Actualización del torneo ${tour.name}: Se programó un nuevo enfrentamiento: ${teamAName} vs ${teamBName}` : undefined;
+
+    if (updatedActiveTour) {
+      realtimeSync.publishAction({
+        type: 'TOURNAMENT_UPDATE',
+        tournament: updatedActiveTour,
+        timestamp: Date.now()
+      });
     }
 
     realtimeSync.publishAction({
       type: 'MATCH_ADD',
       match: created,
+      notifText,
+      tournamentId: selectedTournamentId,
       timestamp: Date.now()
     });
 
-    const baseMatches = latestMatchesRef.current.length > 0 ? latestMatchesRef.current : matches;
-    saveState(teams, updatedTours, [...baseMatches, created]);
-    
-    // Trigger notification
-    const tour = updatedTours.find(t => t.id === selectedTournamentId);
-    const teamAName = teams.find(t => t.id === newMatchState.teamAId)?.name || 'Equipo A';
-    const teamBName = teams.find(t => t.id === newMatchState.teamBId)?.name || 'Equipo B';
-    if (tour) {
-      sendNotification(`Actualización del torneo ${tour.name}: Se programó un nuevo enfrentamiento: ${teamAName} vs ${teamBName}`, tour.id);
-    }
+    commitCloudMutation(
+      { opId: createOpId(), type: 'ADD_MATCH', match: created, updatedTournament: updatedActiveTour },
+      baseTeams,
+      updatedTours,
+      [...baseMatches, created],
+      notifText,
+      tour?.id
+    );
 
     setShowManualMatchModal(false);
     // Reset state
@@ -1519,7 +2036,7 @@ export default function App() {
   };
 
   const handleDeleteMatch = (matchId: string) => {
-    const match = matches.find(m => m.id === matchId);
+    const match = latestMatchesRef.current.find(m => m.id === matchId);
     if (!checkCanEdit(match?.tournamentId)) return;
     showConfirm(
       '¿Eliminar Partido?',
@@ -1530,8 +2047,17 @@ export default function App() {
           matchId,
           timestamp: Date.now()
         });
-        const updatedMatches = matches.filter(m => m.id !== matchId);
-        saveState(teams, tournaments, updatedMatches);
+        const updatedMatches = latestMatchesRef.current.filter(m => m.id !== matchId);
+        commitCloudMutation(
+          { opId: createOpId(), type: 'DELETE_MATCH', matchId },
+          latestTeamsRef.current,
+          latestTournamentsRef.current,
+          updatedMatches,
+          undefined,
+          undefined,
+          { matchIds: [matchId] },
+          true
+        );
       }
     );
   };
@@ -1567,9 +2093,37 @@ export default function App() {
       });
     });
 
-    const otherMatches = matches.filter(m => m.tournamentId !== bracketPairingTour.id);
-    saveState(teams, tournaments, [...otherMatches, ...generated]);
-    sendNotification(`Actualización del torneo ${bracketPairingTour.name}: Se definieron los emparejamientos del árbol de eliminación (${bracketRoundName})`, bracketPairingTour.id);
+    const removedMatchIds = latestMatchesRef.current
+      .filter(m => m.tournamentId === bracketPairingTour.id)
+      .map(m => m.id)
+      .filter(id => !generated.some(g => g.id === id));
+    const otherMatches = latestMatchesRef.current.filter(m => m.tournamentId !== bracketPairingTour.id);
+    const updatedMatches = [...otherMatches, ...generated];
+    const notifText = `Actualización del torneo ${bracketPairingTour.name}: Se definieron los emparejamientos del árbol de eliminación (${bracketRoundName})`;
+
+    realtimeSync.publishAction({
+      type: 'MATCHES_UPDATE',
+      tournamentId: bracketPairingTour.id,
+      matches: generated,
+      notifText,
+      timestamp: Date.now()
+    });
+
+    commitCloudMutation(
+      {
+        opId: createOpId(),
+        type: 'REPLACE_TOURNAMENT_MATCHES',
+        tournamentId: bracketPairingTour.id,
+        matches: generated,
+        removedMatchIds
+      },
+      latestTeamsRef.current,
+      latestTournamentsRef.current,
+      updatedMatches,
+      notifText,
+      bracketPairingTour.id,
+      { matchIds: removedMatchIds }
+    );
     setShowBracketPairingModal(false);
     setBracketPairingTour(null);
     setTournamentSubTab('bracket');
@@ -1626,8 +2180,9 @@ export default function App() {
             return;
           }
           generated = generateRoundRobinMatches(tour.id, ids);
-        } else if (tour.type === 'GRUPOS') {
-          const groups = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'].slice(0, tour.numGroups || 2);
+        } else if (isGroupTournamentType(tour.type)) {
+          const groupCount = tour.type === 'SISTEMA_SUIZO' ? 2 : (tour.numGroups || 2);
+          const groups = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'].slice(0, groupCount);
           groups.forEach(g => {
             const ids = tour.teams.filter(t => t.group === g).map(t => t.teamId);
             if (ids.length >= 2) {
@@ -1676,10 +2231,34 @@ export default function App() {
           return;
         }
 
-        const otherMatches = matches.filter(m => m.tournamentId !== tour.id);
-        saveState(teams, tournaments, [...otherMatches, ...generated]);
-        sendNotification(`Actualización del torneo ${tour.name}: Se generó el fixture completo del torneo`, tour.id);
-        setTournamentSubTab(tour.type === 'LIGA' || tour.type === 'GRUPOS' ? 'matches' : 'bracket');
+        const removedMatchIds = latestMatchesRef.current
+          .filter(m => m.tournamentId === tour.id)
+          .map(m => m.id);
+        const otherMatches = latestMatchesRef.current.filter(m => m.tournamentId !== tour.id);
+        const notifText = `Actualización del torneo ${tour.name}: Se generó el fixture completo del torneo`;
+        realtimeSync.publishAction({
+          type: 'MATCHES_UPDATE',
+          tournamentId: tour.id,
+          matches: generated,
+          notifText,
+          timestamp: Date.now()
+        });
+        commitCloudMutation(
+          {
+            opId: createOpId(),
+            type: 'REPLACE_TOURNAMENT_MATCHES',
+            tournamentId: tour.id,
+            matches: generated,
+            removedMatchIds
+          },
+          latestTeamsRef.current,
+          latestTournamentsRef.current,
+          [...otherMatches, ...generated],
+          notifText,
+          tour.id,
+          { matchIds: removedMatchIds }
+        );
+        setTournamentSubTab(tour.type === 'LIGA' || isGroupTournamentType(tour.type) ? 'matches' : 'bracket');
       },
       'Generar Fixture',
       'Cancelar'
@@ -1708,27 +2287,34 @@ export default function App() {
       timestamp: Date.now()
     });
 
-    saveState([...teams, created], tournaments, matches, notif);
+    commitCloudMutation(
+      { opId: createOpId(), type: 'UPSERT_TEAM', team: created },
+      [...latestTeamsRef.current, created],
+      latestTournamentsRef.current,
+      latestMatchesRef.current,
+      notif
+    );
     setNewTeam({ name: '', primaryColor: '#10b981', secondaryColor: '#1f2937', badgeSymbol: 'ball', logoUrl: '' });
     setShowTeamModal(false);
   };
 
   const handleDeleteTeam = (id: string) => {
     if (role !== 'admin') return;
-    const team = teams.find(t => t.id === id);
+    const team = latestTeamsRef.current.find(t => t.id === id);
     const teamName = team ? `"${team.name}"` : "este club";
     showConfirm(
       '¿Eliminar Club?',
       `¿Está seguro de querer eliminar ${teamName}? Se eliminará de los torneos y partidos asociados de forma permanente.`,
       () => {
-        const filteredTeams = teams.filter(t => t.id !== id);
-        // Remove from tournaments
-        const updatedTournaments = tournaments.map(tour => ({
+        const filteredTeams = latestTeamsRef.current.filter(t => t.id !== id);
+        const updatedTournaments = latestTournamentsRef.current.map(tour => ({
           ...tour,
           teams: tour.teams.filter(tt => tt.teamId !== id)
         }));
-        // Remove from matches
-        const filteredMatches = matches.filter(m => m.teamAId !== id && m.teamBId !== id);
+        const removedMatchIds = latestMatchesRef.current
+          .filter(m => m.teamAId === id || m.teamBId === id)
+          .map(m => m.id);
+        const filteredMatches = latestMatchesRef.current.filter(m => m.teamAId !== id && m.teamBId !== id);
 
         realtimeSync.publishAction({
           type: 'TEAM_DELETE',
@@ -1736,7 +2322,16 @@ export default function App() {
           timestamp: Date.now()
         });
 
-        saveState(filteredTeams, updatedTournaments, filteredMatches);
+        commitCloudMutation(
+          { opId: createOpId(), type: 'DELETE_TEAM', teamId: id },
+          filteredTeams,
+          updatedTournaments,
+          filteredMatches,
+          undefined,
+          undefined,
+          { teamIds: [id], matchIds: removedMatchIds },
+          true
+        );
       }
     );
   };
@@ -1750,7 +2345,9 @@ export default function App() {
       id: `tour-${Date.now()}`,
       name: newTournament.name.trim(),
       type: newTournament.type,
-      numGroups: newTournament.type === 'GRUPOS' ? Number(newTournament.numGroups) : undefined,
+      numGroups: isGroupTournamentType(newTournament.type)
+        ? (newTournament.type === 'SISTEMA_SUIZO' ? 2 : Number(newTournament.numGroups || 2))
+        : undefined,
       numTeams: (newTournament.type === 'LIGA' || newTournament.type === 'ELIMINACION_DIRECTA') ? Number(newTournament.numTeams) : undefined,
       faseFinalType: newTournament.type === 'FASE_FINAL' ? newTournament.faseFinalType : undefined,
       teams: [],
@@ -1767,7 +2364,14 @@ export default function App() {
       timestamp: Date.now()
     });
 
-    saveState(teams, [...tournaments, created], matches, notif, created.id);
+    commitCloudMutation(
+      { opId: createOpId(), type: 'UPSERT_TOURNAMENT', tournament: created },
+      latestTeamsRef.current,
+      [...latestTournamentsRef.current, created],
+      latestMatchesRef.current,
+      notif,
+      created.id
+    );
     setSelectedTournamentId(created.id);
     setNewTournament({ name: '', type: 'LIGA', numGroups: 2, numTeams: 8, faseFinalType: 'semis', logoUrl: '', adminPassword: '', visitorPassword: '' });
     setShowTournamentModal(false);
@@ -1776,14 +2380,17 @@ export default function App() {
 
   const handleDeleteTournament = (id: string) => {
     if (role !== 'admin') return;
-    const tour = tournaments.find(t => t.id === id);
+    const tour = latestTournamentsRef.current.find(t => t.id === id);
     const tourName = tour ? `"${tour.name}"` : "este torneo";
     showConfirm(
       '¿Eliminar Torneo?',
       `¿Está seguro de querer eliminar ${tourName}? Se borrarán también todos sus partidos de forma permanente.`,
       () => {
-        const updatedTours = tournaments.filter(t => t.id !== id);
-        const updatedMatches = matches.filter(m => m.tournamentId !== id);
+        const updatedTours = latestTournamentsRef.current.filter(t => t.id !== id);
+        const removedMatchIds = latestMatchesRef.current
+          .filter(m => m.tournamentId === id)
+          .map(m => m.id);
+        const updatedMatches = latestMatchesRef.current.filter(m => m.tournamentId !== id);
         if (selectedTournamentId === id) {
           setSelectedTournamentId(null);
         }
@@ -1794,7 +2401,16 @@ export default function App() {
           timestamp: Date.now()
         });
 
-        saveState(teams, updatedTours, updatedMatches);
+        commitCloudMutation(
+          { opId: createOpId(), type: 'DELETE_TOURNAMENT', tournamentId: id },
+          latestTeamsRef.current,
+          updatedTours,
+          updatedMatches,
+          undefined,
+          undefined,
+          { tournamentIds: [id], matchIds: removedMatchIds },
+          true
+        );
       }
     );
   };
@@ -1889,28 +2505,58 @@ export default function App() {
       isLlave: true
     };
 
-    // Auto-ensure selected teams are present in currentTour.teams
-    let updatedTours = tournaments;
-    if (currentTour) {
-      const tourTeams = currentTour.teams || [];
+    const baseTeams = latestTeamsRef.current;
+    const baseTournaments = latestTournamentsRef.current;
+    const baseMatches = latestMatchesRef.current;
+    const activeTour = baseTournaments.find(t => t.id === selectedTournamentId) || currentTour;
+
+    // Auto-ensure selected teams are present in activeTour.teams
+    let updatedTours = baseTournaments;
+    let updatedActiveTour: Tournament | undefined;
+    if (activeTour) {
+      const tourTeams = activeTour.teams || [];
       const hasA = tourTeams.some(tt => tt.teamId === manualLlaveState.teamAId);
       const hasB = tourTeams.some(tt => tt.teamId === manualLlaveState.teamBId);
       if (!hasA || !hasB) {
         const newTeams = [...tourTeams];
         if (!hasA) newTeams.push({ teamId: manualLlaveState.teamAId });
         if (!hasB) newTeams.push({ teamId: manualLlaveState.teamBId });
-        updatedTours = tournaments.map(t => t.id === currentTour.id ? { ...t, teams: newTeams } : t);
+        updatedActiveTour = { ...activeTour, teams: newTeams };
+        updatedTours = baseTournaments.map(t => t.id === activeTour.id ? updatedActiveTour! : t);
       }
     }
 
-    const baseMatches = latestMatchesRef.current.length > 0 ? latestMatchesRef.current : matches;
-    saveState(teams, updatedTours, [...baseMatches, created]);
     const tourForLlave = updatedTours.find(t => t.id === selectedTournamentId);
-    const teamAName = teams.find(t => t.id === manualLlaveState.teamAId)?.name || 'Equipo A';
-    const teamBName = teams.find(t => t.id === manualLlaveState.teamBId)?.name || 'Equipo B';
-    if (tourForLlave) {
-      sendNotification(`Actualización del torneo ${tourForLlave.name}: Se programó un nuevo cruce de eliminación directa (${created.round}): ${teamAName} vs ${teamBName}`, tourForLlave.id);
+    const teamAName = baseTeams.find(t => t.id === manualLlaveState.teamAId)?.name || 'Equipo A';
+    const teamBName = baseTeams.find(t => t.id === manualLlaveState.teamBId)?.name || 'Equipo B';
+    const notifText = tourForLlave
+      ? `Actualización del torneo ${tourForLlave.name}: Se programó un nuevo cruce de eliminación directa (${created.round}): ${teamAName} vs ${teamBName}`
+      : undefined;
+
+    if (updatedActiveTour) {
+      realtimeSync.publishAction({
+        type: 'TOURNAMENT_UPDATE',
+        tournament: updatedActiveTour,
+        timestamp: Date.now()
+      });
     }
+
+    realtimeSync.publishAction({
+      type: 'MATCH_ADD',
+      match: created,
+      notifText,
+      tournamentId: selectedTournamentId,
+      timestamp: Date.now()
+    });
+
+    commitCloudMutation(
+      { opId: createOpId(), type: 'ADD_MATCH', match: created, updatedTournament: updatedActiveTour },
+      baseTeams,
+      updatedTours,
+      [...baseMatches, created],
+      notifText,
+      tourForLlave?.id
+    );
     setShowAddManualLlaveModal(false);
     setManualLlaveState({
       phaseName: 'Octavos de Final',
@@ -1930,7 +2576,10 @@ export default function App() {
       return;
     }
 
-    const tour = tournaments.find(t => t.id === selectedTournamentId);
+    const baseTeams = latestTeamsRef.current;
+    const baseTournaments = latestTournamentsRef.current;
+    const baseMatches = latestMatchesRef.current;
+    const tour = baseTournaments.find(t => t.id === selectedTournamentId);
     if (!tour) return;
 
     // Check if already assigned
@@ -1939,51 +2588,102 @@ export default function App() {
       return;
     }
 
-    const updatedTours = tournaments.map(t => {
-      if (t.id === selectedTournamentId) {
-        return {
-          ...t,
-          teams: [...t.teams, {
-            teamId: assignTeamState.teamId,
-            group: t.type === 'GRUPOS' ? assignTeamState.group : undefined
-          }]
-        };
-      }
-      return t;
+    const updatedTour: Tournament = {
+      ...tour,
+      teams: [...tour.teams, {
+        teamId: assignTeamState.teamId,
+        group: isGroupTournamentType(tour.type) ? assignTeamState.group : undefined
+      }]
+    };
+    const updatedTours = baseTournaments.map(t => t.id === selectedTournamentId ? updatedTour : t);
+
+    const assignedTeamObj = baseTeams.find(t => t.id === assignTeamState.teamId);
+    const notifText = assignedTeamObj
+      ? `Actualización del torneo ${tour.name}: Se integró a ${assignedTeamObj.name} a la competencia`
+      : undefined;
+
+    realtimeSync.publishAction({
+      type: 'TOURNAMENT_UPDATE',
+      tournament: updatedTour,
+      notifText,
+      tournamentId: tour.id,
+      timestamp: Date.now()
     });
 
-    saveState(teams, updatedTours, matches);
-    const assignedTeamObj = teams.find(t => t.id === assignTeamState.teamId);
-    if (assignedTeamObj) {
-      sendNotification(`Actualización del torneo ${tour.name}: Se integró a ${assignedTeamObj.name} a la competencia`, tour.id);
-    }
+    commitCloudMutation(
+      { opId: createOpId(), type: 'UPSERT_TOURNAMENT', tournament: updatedTour },
+      baseTeams,
+      updatedTours,
+      baseMatches,
+      notifText,
+      tour.id
+    );
     setShowAssignModal(false);
     setAssignTeamState({ teamId: '', group: 'A' });
   };
 
   const handleRemoveTeamFromTournament = (teamId: string) => {
     if (!checkCanEdit(selectedTournamentId) || !selectedTournamentId) return;
-    const team = teams.find(t => t.id === teamId);
+    const team = latestTeamsRef.current.find(t => t.id === teamId);
     const teamName = team ? `"${team.name}"` : "este equipo";
     showConfirm(
       '¿Desvincular Equipo?',
       `¿Está seguro de querer desvincular ${teamName} de este torneo?`,
       () => {
-        const updatedTours = tournaments.map(t => {
+        const baseTeams = latestTeamsRef.current;
+        const baseTournaments = latestTournamentsRef.current;
+        const baseMatches = latestMatchesRef.current;
+        let updatedTourObj: Tournament | undefined;
+
+        const updatedTours = baseTournaments.map(t => {
           if (t.id === selectedTournamentId) {
-            return {
+            updatedTourObj = {
               ...t,
               teams: t.teams.filter(tt => tt.teamId !== teamId)
             };
+            return updatedTourObj;
           }
           return t;
         });
 
-        const updatedMatches = matches.filter(m => 
+        const removedMatchIds = baseMatches
+          .filter(m => m.tournamentId === selectedTournamentId && (m.teamAId === teamId || m.teamBId === teamId))
+          .map(m => m.id);
+        const updatedMatches = baseMatches.filter(m => 
           !(m.tournamentId === selectedTournamentId && (m.teamAId === teamId || m.teamBId === teamId))
         );
+        const remainingTourMatches = updatedMatches.filter(m => m.tournamentId === selectedTournamentId);
 
-        saveState(teams, updatedTours, updatedMatches);
+        if (updatedTourObj) {
+          realtimeSync.publishAction({
+            type: 'TOURNAMENT_UPDATE',
+            tournament: updatedTourObj,
+            timestamp: Date.now()
+          });
+        }
+        realtimeSync.publishAction({
+          type: 'MATCHES_UPDATE',
+          tournamentId: selectedTournamentId,
+          matches: remainingTourMatches,
+          timestamp: Date.now()
+        });
+
+        commitCloudMutation(
+          {
+            opId: createOpId(),
+            type: 'REPLACE_TOURNAMENT_MATCHES',
+            tournamentId: selectedTournamentId,
+            matches: remainingTourMatches,
+            removedMatchIds,
+            updatedTournament: updatedTourObj
+          },
+          baseTeams,
+          updatedTours,
+          updatedMatches,
+          undefined,
+          undefined,
+          { matchIds: removedMatchIds }
+        );
       }
     );
   };
@@ -2017,11 +2717,15 @@ export default function App() {
     const penB = matchDetailsState.penaltiesB.trim() !== '' ? Number(matchDetailsState.penaltiesB) : null;
     const isPlayed = sA !== null && sB !== null;
 
-    const exists = matches.some(m => m.id === editingMatchDetails.id);
+    const baseTeams = latestTeamsRef.current;
+    const baseTournaments = latestTournamentsRef.current;
+    const baseMatches = latestMatchesRef.current;
+
+    const exists = baseMatches.some(m => m.id === editingMatchDetails.id);
     let updated: Match[];
 
     if (exists) {
-      updated = matches.map(m => {
+      updated = baseMatches.map(m => {
         if (m.id === editingMatchDetails.id) {
           return {
             ...m,
@@ -2033,7 +2737,7 @@ export default function App() {
             penaltiesA: penA,
             penaltiesB: penB,
             played: isPlayed,
-            group: currentTour?.type === 'GRUPOS' ? matchDetailsState.group : undefined,
+            group: isGroupTournamentType(currentTour?.type) && editingMatchDetails.round !== 'LLAVES' ? matchDetailsState.group : undefined,
             overrideTeams: matchDetailsState.overrideTeams,
             freeTeamId: matchDetailsState.freeTeamId || undefined,
             time: matchDetailsState.time.trim() || undefined,
@@ -2053,18 +2757,18 @@ export default function App() {
         penaltiesA: penA,
         penaltiesB: penB,
         played: isPlayed,
-        group: undefined,
+        group: isGroupTournamentType(currentTour?.type) && editingMatchDetails.round !== 'LLAVES' ? matchDetailsState.group : undefined,
         overrideTeams: matchDetailsState.overrideTeams,
         freeTeamId: matchDetailsState.freeTeamId || undefined,
         time: matchDetailsState.time.trim() || undefined,
         venue: matchDetailsState.venue.trim() || undefined
       } as any;
-      updated = [...matches, newMatch];
+      updated = [...baseMatches, newMatch];
     }
 
-    const tour = tournaments.find(t => t.id === editingMatchDetails.tournamentId);
-    const teamA = teams.find(t => t.id === matchDetailsState.teamAId)?.name || 'Equipo A';
-    const teamB = teams.find(t => t.id === matchDetailsState.teamBId)?.name || 'Equipo B';
+    const tour = baseTournaments.find(t => t.id === editingMatchDetails.tournamentId);
+    const teamA = baseTeams.find(t => t.id === matchDetailsState.teamAId)?.name || 'Equipo A';
+    const teamB = baseTeams.find(t => t.id === matchDetailsState.teamBId)?.name || 'Equipo B';
 
     const notifText = tour ? (
       isPlayed ? (
@@ -2074,15 +2778,23 @@ export default function App() {
       )
     ) : undefined;
 
+    const savedMatch = updated.find(m => m.id === editingMatchDetails.id)!;
     realtimeSync.publishAction({
       type: 'MATCHES_UPDATE',
       tournamentId: editingMatchDetails.tournamentId,
-      matches: updated.filter(m => m.tournamentId === editingMatchDetails.tournamentId),
+      matches: [savedMatch],
       notifText,
       timestamp: Date.now()
     });
 
-    saveState(teams, tournaments, updated, notifText, editingMatchDetails.tournamentId);
+    commitCloudMutation(
+      { opId: createOpId(), type: 'UPSERT_MATCH', match: savedMatch },
+      baseTeams,
+      baseTournaments,
+      updated,
+      notifText,
+      editingMatchDetails.tournamentId
+    );
 
     setEditingMatchDetails(null);
   };
@@ -2090,22 +2802,29 @@ export default function App() {
   // --- RESOLVE ANY BRACKET SOURCE TO REAL-TIME STANDINGS TEAM ---
   const resolveBracketSource = (
     tourId: string,
-    sourceKey: string
+    sourceKey: string,
+    overrideMatches?: Match[],
+    overrideTournaments?: Tournament[],
+    overrideTeams?: Team[]
   ): { teamId: string; team?: Team; label: string; stats?: string; isQualified: boolean } => {
+    const activeMatches = overrideMatches || matches;
+    const activeTournaments = overrideTournaments || tournaments;
+    const activeTeams = overrideTeams || teams;
+
     if (!sourceKey || sourceKey === 'TBD') {
       return { teamId: '', label: 'Por definir (TBD)', isQualified: false };
     }
 
     if (sourceKey.startsWith('TEAM:')) {
       const tId = sourceKey.replace('TEAM:', '');
-      const t = teams.find(x => x.id === tId);
+      const t = activeTeams.find(x => x.id === tId);
       return { teamId: tId, team: t, label: t?.name || 'Equipo Asignado', isQualified: Boolean(t) };
     }
 
     // Resolves Formato Suizo winners: WINNER_SUIZO_1 to 4
     if (sourceKey.startsWith('WINNER_SUIZO_')) {
       const cruceNum = parseInt(sourceKey.replace('WINNER_SUIZO_', ''), 10);
-      const cruceMatches = matches.filter(m => m.tournamentId === tourId && m.isLlave && (
+      const cruceMatches = activeMatches.filter(m => m.tournamentId === tourId && m.isLlave && (
         (m.label && m.label.includes(`Cruce ${cruceNum}`)) ||
         m.sourceA === (cruceNum === 1 ? 'A_3' : cruceNum === 2 ? 'A_4' : cruceNum === 3 ? 'B_3' : 'B_4')
       ));
@@ -2118,7 +2837,7 @@ export default function App() {
         else if ((cruceMatch.penaltiesB ?? 0) > (cruceMatch.penaltiesA ?? 0)) winningTeamId = cruceMatch.teamBId;
 
         if (winningTeamId) {
-          const t = teams.find(x => x.id === winningTeamId);
+          const t = activeTeams.find(x => x.id === winningTeamId);
           return {
             teamId: winningTeamId,
             team: t,
@@ -2147,7 +2866,7 @@ export default function App() {
       const parts = sourceKey.split(':');
       const targetRound = parts[1];
       const matchIdx = parseInt(parts[2], 10);
-      const roundMatches = matches.filter(m => m.tournamentId === tourId && m.isLlave && (
+      const roundMatches = activeMatches.filter(m => m.tournamentId === tourId && m.isLlave && (
         m.round === targetRound ||
         (targetRound === 'Semi Final' && (m.round === 'Semifinal' || m.round === 'Semifinales')) ||
         (targetRound === 'Gran Final' && m.round === 'Final')
@@ -2161,7 +2880,7 @@ export default function App() {
         else if ((targetMatch.penaltiesB ?? 0) > (targetMatch.penaltiesA ?? 0)) winningTeamId = targetMatch.teamBId;
 
         if (winningTeamId) {
-          const t = teams.find(x => x.id === winningTeamId);
+          const t = activeTeams.find(x => x.id === winningTeamId);
           return {
             teamId: winningTeamId,
             team: t,
@@ -2181,9 +2900,9 @@ export default function App() {
 
     if (sourceKey.startsWith('LIGA_')) {
       const rank = parseInt(sourceKey.replace('LIGA_', ''), 10);
-      const standings = calculateStandings(tourId);
+      const standings = calculateStandings(tourId, undefined, activeMatches, activeTournaments);
       const row = standings[rank - 1];
-      const team = row ? teams.find(t => t.id === row.teamId) : undefined;
+      const team = row ? activeTeams.find(t => t.id === row.teamId) : undefined;
       const label = `${rank}º Lugar Liga`;
       const stats = row && row.played > 0 ? `${row.points} pts | DG: ${row.goalDifference > 0 ? `+${row.goalDifference}` : row.goalDifference}` : undefined;
       return {
@@ -2201,12 +2920,12 @@ export default function App() {
       const targetGroupPos = parseInt(parts[1], 10);
       const bestIndex = parseInt(parts[2], 10) - 1;
 
-      const tour = tournaments.find(t => t.id === tourId);
+      const tour = activeTournaments.find(t => t.id === tourId);
       const numGroups = tour?.numGroups || 2;
       const groupsList = Array.from({ length: numGroups }, (_, i) => String.fromCharCode(65 + i));
 
       const candidates = groupsList.map(g => {
-        const std = calculateStandings(tourId, g);
+        const std = calculateStandings(tourId, g, activeMatches, activeTournaments);
         return std && std.length >= targetGroupPos
           ? { group: g, teamId: std[targetGroupPos - 1].teamId, row: std[targetGroupPos - 1] }
           : null;
@@ -2219,7 +2938,7 @@ export default function App() {
       });
 
       const targetCandidate = candidates[bestIndex];
-      const team = targetCandidate ? teams.find(t => t.id === targetCandidate.teamId) : undefined;
+      const team = targetCandidate ? activeTeams.find(t => t.id === targetCandidate.teamId) : undefined;
       const ordinals = ['1er', '2do', '3er', '4to', '5to', '6to'];
       const label = `${ordinals[bestIndex] || `${bestIndex + 1}º`} Mejor ${targetGroupPos}º`;
       const stats = targetCandidate && targetCandidate.row.played > 0 
@@ -2240,9 +2959,9 @@ export default function App() {
     if (match) {
       const group = match[1];
       const rank = parseInt(match[2], 10);
-      const standings = calculateStandings(tourId, group);
+      const standings = calculateStandings(tourId, group, activeMatches, activeTournaments);
       const row = standings[rank - 1];
-      const team = row ? teams.find(t => t.id === row.teamId) : undefined;
+      const team = row ? activeTeams.find(t => t.id === row.teamId) : undefined;
       const ordinals = ['1ro', '2do', '3ro', '4to', '5to', '6to', '7mo', '8vo', '9no', '10mo', '11vo', '12vo', '13vo', '14vo', '15vo', '16vo'];
       const label = `${ordinals[rank - 1] || `${rank}º`} Grupo ${group}`;
       const stats = row && row.played > 0 
@@ -2265,8 +2984,8 @@ export default function App() {
   const getAvailableBracketSources = (tour: Tournament) => {
     const options: { value: string; label: string; group: string }[] = [];
 
-    if (tour.type === 'GRUPOS') {
-      const numGroups = tour.numGroups || 2;
+    if (isGroupTournamentType(tour.type)) {
+      const numGroups = tour.type === 'SISTEMA_SUIZO' ? 2 : (tour.numGroups || 2);
       const groupsList = Array.from({ length: numGroups }, (_, i) => String.fromCharCode(65 + i));
 
       // 1. Group positions
@@ -2314,7 +3033,7 @@ export default function App() {
     }
 
     // Formato Suizo options
-    if (tour.type === 'GRUPOS' && (tour.numGroups || 2) >= 2) {
+    if (isGroupTournamentType(tour.type) && (tour.type === 'SISTEMA_SUIZO' || (tour.numGroups || 2) >= 2)) {
       options.push(
         { value: 'WINNER_SUIZO_1', label: 'Ganador Cruce 1 (3°A vs 6°B)', group: 'Formato Suizo - Ganadores de Cruces' },
         { value: 'WINNER_SUIZO_2', label: 'Ganador Cruce 2 (4°A vs 5°B)', group: 'Formato Suizo - Ganadores de Cruces' },
@@ -2366,19 +3085,19 @@ export default function App() {
       rules: { sourceA: string; sourceB: string; customLabel?: string }[];
     }[] = [];
 
-    const isGrupos = tour.type === 'GRUPOS';
-    const numGroups = tour.numGroups || 2;
+    const isGrupos = isGroupTournamentType(tour.type);
+    const numGroups = tour.type === 'SISTEMA_SUIZO' ? 2 : (tour.numGroups || 2);
 
     // ==========================================
-    // 0. FORMATO SUIZO (14 EQUIPOS - 2 GRUPOS DE 7)
+    // 0. FORMATO SUIZO (2 GRUPOS: 1°-2° CUARTOS, 3°-6° CRUCES, 7°+ ELIMINADO)
     // ==========================================
     if (isGrupos && numGroups >= 2) {
       templates.push({
         id: 'formato_suizo_cruces',
         category: 'FORMATO_SUIZO',
-        name: 'Formato Suizo: Cruces Clasificatorios 3° al 6° (4 Llaves)',
+        name: 'Sistema Suizo: Cruces Clasificatorios 3° al 6° (4 Llaves)',
         phaseName: 'Cruces Clasificatorios (Formato Suizo)',
-        description: 'Cruces cruzados entre grupos: 3°A vs 6°B, 4°A vs 5°B, 3°B vs 6°A, 4°B vs 5°A. 1° y 2° avanzan directo a Cuartos; 7° eliminado.',
+        description: 'Cruces cruzados entre grupos: 3°A vs 6°B, 4°A vs 5°B, 3°B vs 6°A, 4°B vs 5°A. 1° y 2° avanzan directo a Cuartos; 7° en adelante eliminados.',
         rules: [
           { sourceA: 'A_3', sourceB: 'B_6', customLabel: 'Cruce 1: 3° Grupo A VS 6° Grupo B' },
           { sourceA: 'A_4', sourceB: 'B_5', customLabel: 'Cruce 2: 4° Grupo A VS 5° Grupo B' },
@@ -2842,15 +3561,22 @@ export default function App() {
       };
     });
 
+    const baseTeams = latestTeamsRef.current;
+    const baseTournaments = latestTournamentsRef.current;
+    const baseMatches = latestMatchesRef.current;
+
     let updatedMatches: Match[];
+    let removedMatchIds: string[] = [];
     if (bracketBuilderReplaceExisting) {
-      // Remove any existing bracket matches for this phase
+      removedMatchIds = baseMatches
+        .filter(m => m.tournamentId === currentTour.id && m.isLlave && m.round === phase)
+        .map(m => m.id);
       updatedMatches = [
-        ...matches.filter(m => !(m.tournamentId === currentTour.id && m.isLlave && m.round === phase)),
+        ...baseMatches.filter(m => !(m.tournamentId === currentTour.id && m.isLlave && m.round === phase)),
         ...newMatches
       ];
     } else {
-      updatedMatches = [...matches, ...newMatches];
+      updatedMatches = [...baseMatches, ...newMatches];
     }
 
     const notifText = `🏆 Nuevas llaves generadas para "${currentTour.name}": ${phase} (${newMatches.length} partidos)`;
@@ -2858,12 +3584,34 @@ export default function App() {
     realtimeSync.publishAction({
       type: 'MATCHES_UPDATE',
       tournamentId: currentTour.id,
-      matches: updatedMatches.filter(m => m.tournamentId === currentTour.id),
+      matches: newMatches,
       notifText,
       timestamp: Date.now()
     });
 
-    saveState(teams, tournaments, updatedMatches, notifText, currentTour.id);
+    commitCloudMutation(
+      bracketBuilderReplaceExisting
+        ? {
+            opId: createOpId(),
+            type: 'REPLACE_TOURNAMENT_MATCHES',
+            tournamentId: currentTour.id,
+            matches: newMatches,
+            removedMatchIds,
+            targetRound: phase
+          }
+        : {
+            opId: createOpId(),
+            type: 'ADD_MATCHES',
+            tournamentId: currentTour.id,
+            matches: newMatches
+          },
+      baseTeams,
+      baseTournaments,
+      updatedMatches,
+      notifText,
+      currentTour.id,
+      removedMatchIds.length > 0 ? { matchIds: removedMatchIds } : undefined
+    );
     setShowBracketBuilderModal(false);
   };
 
@@ -2871,7 +3619,7 @@ export default function App() {
   const handleGenerateFormatoSuizo = (mode: 'cruces' | 'full' | 'all') => {
     if (!currentTour || !checkCanEdit(currentTour.id)) return;
 
-    const baseMatches = latestMatchesRef.current.length > 0 ? latestMatchesRef.current : matches;
+    const baseMatches = latestMatchesRef.current;
     const newMatches: Match[] = [];
     const timestamp = Date.now();
 
@@ -2984,8 +3732,12 @@ export default function App() {
     }
 
     let updatedMatches: Match[];
+    let removedMatchIds: string[] = [];
     if (formatoSuizoReplaceExisting) {
       const generatedRounds = new Set(newMatches.map(m => m.round));
+      removedMatchIds = baseMatches
+        .filter(m => m.tournamentId === currentTour.id && m.isLlave && generatedRounds.has(m.round))
+        .map(m => m.id);
       updatedMatches = [
         ...baseMatches.filter(m => !(m.tournamentId === currentTour.id && m.isLlave && generatedRounds.has(m.round))),
         ...newMatches
@@ -2995,17 +3747,46 @@ export default function App() {
     }
 
     const notifText = `🏆 Formato Suizo generado para "${currentTour.name}": ${newMatches.length} partidos programados`;
-    saveState(teams, tournaments, updatedMatches, notifText, currentTour.id);
+    realtimeSync.publishAction({
+      type: 'MATCHES_UPDATE',
+      tournamentId: currentTour.id,
+      matches: newMatches,
+      notifText,
+      timestamp: Date.now()
+    });
+    const remainingTourMatches = updatedMatches.filter(m => m.tournamentId === currentTour.id);
+    commitCloudMutation(
+      formatoSuizoReplaceExisting
+        ? {
+            opId: createOpId(),
+            type: 'REPLACE_TOURNAMENT_MATCHES',
+            tournamentId: currentTour.id,
+            matches: remainingTourMatches,
+            removedMatchIds
+          }
+        : {
+            opId: createOpId(),
+            type: 'ADD_MATCHES',
+            tournamentId: currentTour.id,
+            matches: newMatches
+          },
+      latestTeamsRef.current,
+      latestTournamentsRef.current,
+      updatedMatches,
+      notifText,
+      currentTour.id,
+      removedMatchIds.length > 0 ? { matchIds: removedMatchIds } : undefined
+    );
     setShowFormatoSuizoModal(false);
-    setActiveCloudNotif({ id: Date.now(), text: notifText, timestamp: Date.now() });
+    setActiveCloudNotif({ id: `notif-${Date.now()}`, text: notifText, timestamp: Date.now() });
   };
 
   // --- QUICK STAGE GENERATOR (OCTAVOS, CUARTOS, SEMI FINAL, GRAN FINAL) ---
   const handleQuickGenerateStage = (stageName: 'Octavos de Final' | 'Cuartos de Final' | 'Semi Final' | 'Gran Final') => {
     if (!currentTour || !checkCanEdit(currentTour.id)) return;
-    const baseMatches = latestMatchesRef.current.length > 0 ? latestMatchesRef.current : matches;
-    const isGrupos = currentTour.type === 'GRUPOS';
-    const numGroups = currentTour.numGroups || 2;
+    const baseMatches = latestMatchesRef.current;
+    const isGrupos = isGroupTournamentType(currentTour.type);
+    const numGroups = currentTour.type === 'SISTEMA_SUIZO' ? 2 : (currentTour.numGroups || 2);
     const newMatches: Match[] = [];
     const timestamp = Date.now();
 
@@ -3099,6 +3880,31 @@ export default function App() {
           { sourceA: 'B_1', sourceB: 'A_2', label: '1ro Grupo B VS 2do Grupo A' },
           { sourceA: 'C_1', sourceB: 'D_2', label: '1ro Grupo C VS 2do Grupo D' },
           { sourceA: 'D_1', sourceB: 'C_2', label: '1ro Grupo D VS 2do Grupo C' }
+        ];
+        rules.forEach((r, idx) => {
+          const resA = resolveBracketSource(currentTour.id, r.sourceA);
+          const resB = resolveBracketSource(currentTour.id, r.sourceB);
+          newMatches.push({
+            id: `m-cuartos-${timestamp}-${idx}`,
+            tournamentId: currentTour.id,
+            teamAId: resA.teamId || '',
+            teamBId: resB.teamId || '',
+            scoreA: null,
+            scoreB: null,
+            played: false,
+            round: 'Cuartos de Final',
+            isLlave: true,
+            label: r.label,
+            sourceA: r.sourceA,
+            sourceB: r.sourceB
+          });
+        });
+      } else if (currentTour.type === 'SISTEMA_SUIZO') {
+        const rules = [
+          { sourceA: 'A_1', sourceB: 'WINNER_SUIZO_4', label: 'Cuartos 1: 1° Grupo A VS Ganador Cruce 4 (4°B vs 5°A)' },
+          { sourceA: 'B_2', sourceB: 'WINNER_SUIZO_1', label: 'Cuartos 2: 2° Grupo B VS Ganador Cruce 1 (3°A vs 6°B)' },
+          { sourceA: 'B_1', sourceB: 'WINNER_SUIZO_2', label: 'Cuartos 3: 1° Grupo B VS Ganador Cruce 2 (4°A vs 5°B)' },
+          { sourceA: 'A_2', sourceB: 'WINNER_SUIZO_3', label: 'Cuartos 4: 2° Grupo A VS Ganador Cruce 3 (3°B vs 6°A)' }
         ];
         rules.forEach((r, idx) => {
           const resA = resolveBracketSource(currentTour.id, r.sourceA);
@@ -3237,32 +4043,54 @@ export default function App() {
 
     const updatedMatches = [...baseMatches, ...newMatches];
     const notifText = `🏆 Nuevos enfrentamientos generados según tabla: ${stageName} (${newMatches.length} partidos)`;
-    saveState(teams, tournaments, updatedMatches, notifText, currentTour.id);
-    setActiveCloudNotif({ id: Date.now(), text: notifText, timestamp: Date.now() });
+    realtimeSync.publishAction({
+      type: 'MATCHES_UPDATE',
+      tournamentId: currentTour.id,
+      matches: newMatches,
+      notifText,
+      timestamp: Date.now()
+    });
+    commitCloudMutation(
+      { opId: createOpId(), type: 'ADD_MATCHES', tournamentId: currentTour.id, matches: newMatches },
+      latestTeamsRef.current,
+      latestTournamentsRef.current,
+      updatedMatches,
+      notifText,
+      currentTour.id
+    );
+    setActiveCloudNotif({ id: `notif-${Date.now()}`, text: notifText, timestamp: Date.now() });
   };
 
   const handleSyncBracketStandings = (tour: Tournament) => {
     if (!checkCanEdit(tour.id)) return;
+    const baseTeams = latestTeamsRef.current;
+    const baseTournaments = latestTournamentsRef.current;
+    const baseMatches = latestMatchesRef.current;
     let updatedCount = 0;
-    const updatedMatches = matches.map(m => {
+    const modifiedMatches: Match[] = [];
+    const updatedMatches = baseMatches.map(m => {
       if (m.tournamentId === tour.id && m.isLlave && !m.played && (m.sourceA || m.sourceB)) {
         let newTeamAId = m.teamAId;
         let newTeamBId = m.teamBId;
         if (m.sourceA) {
-          const resA = resolveBracketSource(tour.id, m.sourceA);
+          const resA = resolveBracketSource(tour.id, m.sourceA, baseMatches, baseTournaments, baseTeams);
           if (resA.teamId && resA.teamId !== m.teamAId) {
             newTeamAId = resA.teamId;
             updatedCount++;
           }
         }
         if (m.sourceB) {
-          const resB = resolveBracketSource(tour.id, m.sourceB);
+          const resB = resolveBracketSource(tour.id, m.sourceB, baseMatches, baseTournaments, baseTeams);
           if (resB.teamId && resB.teamId !== m.teamBId) {
             newTeamBId = resB.teamId;
             updatedCount++;
           }
         }
-        return { ...m, teamAId: newTeamAId, teamBId: newTeamBId };
+        if (newTeamAId !== m.teamAId || newTeamBId !== m.teamBId) {
+          const updatedItem = { ...m, teamAId: newTeamAId, teamBId: newTeamBId };
+          modifiedMatches.push(updatedItem);
+          return updatedItem;
+        }
       }
       return m;
     });
@@ -3272,25 +4100,32 @@ export default function App() {
       realtimeSync.publishAction({
         type: 'MATCHES_UPDATE',
         tournamentId: tour.id,
-        matches: updatedMatches.filter(m => m.tournamentId === tour.id),
+        matches: modifiedMatches,
         notifText,
         timestamp: Date.now()
       });
-      saveState(teams, tournaments, updatedMatches, notifText, tour.id);
-      setActiveCloudNotif({ id: Date.now(), text: notifText, timestamp: Date.now() });
+      commitCloudMutation(
+        { opId: createOpId(), type: 'ADD_MATCHES', tournamentId: tour.id, matches: modifiedMatches },
+        baseTeams,
+        baseTournaments,
+        updatedMatches,
+        notifText,
+        tour.id
+      );
+      setActiveCloudNotif({ id: `notif-${Date.now()}`, text: notifText, timestamp: Date.now() });
     } else {
-      setActiveCloudNotif({ id: Date.now(), text: '✅ Las llaves ya se encuentran al día con las tablas de posiciones.', timestamp: Date.now() });
+      setActiveCloudNotif({ id: `notif-${Date.now()}`, text: '✅ Las llaves ya se encuentran al día con las tablas de posiciones.', timestamp: Date.now() });
     }
   };
 
-  // --- AUTO LLAVES GENERATION SYSTEM FOR GROUPS (LEGACY PRESETS COMPATIBILITY) ---
+  // --- AUTO LLAVES GENERATION SYSTEM FOR GRUPOS (LEGACY PRESETS COMPATIBILITY) ---
   const getPairingTemplates = (numGroups: number) => {
     if (!currentTour) return [];
     return getBracketTemplates(currentTour);
   };
 
   const generateMatchupsFromTemplate = (tourId: string, templateId: string): { teamAId: string; teamBId: string; label: string }[] => {
-    const tour = tournaments.find(t => t.id === tourId);
+    const tour = latestTournamentsRef.current.find(t => t.id === tourId) || tournaments.find(t => t.id === tourId);
     if (!tour) return [];
     const templates = getBracketTemplates(tour);
     const selected = templates.find(t => t.id === templateId);
@@ -3326,8 +4161,19 @@ export default function App() {
       label: p.label
     }));
 
-    // Add them to the existing matches
-    saveState(teams, tournaments, [...matches, ...createdMatches]);
+    const updatedMatches = [...latestMatchesRef.current, ...createdMatches];
+    realtimeSync.publishAction({
+      type: 'MATCHES_UPDATE',
+      tournamentId: currentTour.id,
+      matches: createdMatches,
+      timestamp: Date.now()
+    });
+    commitCloudMutation(
+      { opId: createOpId(), type: 'ADD_MATCHES', tournamentId: currentTour.id, matches: createdMatches },
+      latestTeamsRef.current,
+      latestTournamentsRef.current,
+      updatedMatches
+    );
     setShowAutoLlaveModal(false);
   };
 
@@ -3350,11 +4196,15 @@ export default function App() {
     const penaltiesB = editPenaltiesB.trim() !== '' ? Number(editPenaltiesB) : null;
     const played = scoreA !== null && scoreB !== null;
 
-    const exists = matches.some(m => m.id === editingMatch.id);
+    const baseTeams = latestTeamsRef.current;
+    const baseTournaments = latestTournamentsRef.current;
+    const baseMatches = latestMatchesRef.current;
+
+    const exists = baseMatches.some(m => m.id === editingMatch.id);
     let updatedMatches: Match[];
 
     if (exists) {
-      updatedMatches = matches.map(m => {
+      updatedMatches = baseMatches.map(m => {
         if (m.id === editingMatch.id) {
           return {
             ...m,
@@ -3369,7 +4219,7 @@ export default function App() {
       });
     } else {
       updatedMatches = [
-        ...matches,
+        ...baseMatches,
         {
           ...editingMatch,
           scoreA,
@@ -3381,7 +4231,10 @@ export default function App() {
       ];
     }
 
-    const tour = tournaments.find(t => t.id === editingMatch.tournamentId);
+    const tour = baseTournaments.find(t => t.id === editingMatch.tournamentId);
+
+    const extraMatches: Match[] = [];
+    const primaryMatch = updatedMatches.find(m => m.id === editingMatch.id)!;
 
     // --- BRACKET AUTO-PROGRESSION LOGIC ---
     if (played && tour && (tour.type === 'ELIMINACION_DIRECTA' || tour.type === 'FASE_FINAL') && editingMatch.bracketSlot !== undefined) {
@@ -3423,14 +4276,16 @@ export default function App() {
         );
 
         if (nextMatchIndex !== -1) {
-          if (isTeamA) {
-            updatedMatches[nextMatchIndex].teamAId = winnerId;
-          } else {
-            updatedMatches[nextMatchIndex].teamBId = winnerId;
-          }
+          const updatedNext = {
+            ...updatedMatches[nextMatchIndex],
+            teamAId: isTeamA ? winnerId : updatedMatches[nextMatchIndex].teamAId,
+            teamBId: isTeamA ? updatedMatches[nextMatchIndex].teamBId : winnerId
+          };
+          updatedMatches[nextMatchIndex] = updatedNext;
+          extraMatches.push(updatedNext);
         } else {
           // Dynamically push a next stage match if it doesn't exist
-          updatedMatches.push({
+          const createdNext: Match = {
             id: `m-${tour.id}-bracket-${nextRound}-${nextSlot}`,
             tournamentId: tour.id,
             teamAId: isTeamA ? winnerId : '',
@@ -3440,14 +4295,16 @@ export default function App() {
             played: false,
             round: nextRound,
             bracketSlot: nextSlot
-          });
+          };
+          updatedMatches.push(createdNext);
+          extraMatches.push(createdNext);
         }
       }
     }
 
-    const scoreTour = tournaments.find(t => t.id === editingMatch.tournamentId);
-    const teamA = teams.find(t => t.id === editingMatch.teamAId)?.name || 'Equipo A';
-    const teamB = teams.find(t => t.id === editingMatch.teamBId)?.name || 'Equipo B';
+    const scoreTour = baseTournaments.find(t => t.id === editingMatch.tournamentId);
+    const teamA = baseTeams.find(t => t.id === editingMatch.teamAId)?.name || 'Equipo A';
+    const teamB = baseTeams.find(t => t.id === editingMatch.teamBId)?.name || 'Equipo B';
     let notifText = '';
     if (scoreTour) {
       if (played) {
@@ -3465,18 +4322,32 @@ export default function App() {
     realtimeSync.publishAction({
       type: 'MATCHES_UPDATE',
       tournamentId: editingMatch.tournamentId,
-      matches: updatedMatches.filter(m => m.tournamentId === editingMatch.tournamentId),
+      matches: [primaryMatch, ...extraMatches],
       notifText: notifText || undefined,
       timestamp: Date.now()
     });
 
-    saveState(teams, tournaments, updatedMatches, notifText || undefined, scoreTour?.id);
+    commitCloudMutation(
+      { opId: createOpId(), type: 'UPSERT_MATCH', match: primaryMatch, extraMatches },
+      baseTeams,
+      baseTournaments,
+      updatedMatches,
+      notifText || undefined,
+      scoreTour?.id
+    );
     setEditingMatch(null);
   };
 
   // --- STANDINGS CALCULATOR ---
-  const calculateStandings = (tournamentId: string, groupFilter?: string): StandingRow[] => {
-    const tour = tournaments.find(t => t.id === tournamentId);
+  const calculateStandings = (
+    tournamentId: string,
+    groupFilter?: string,
+    overrideMatches?: Match[],
+    overrideTournaments?: Tournament[]
+  ): StandingRow[] => {
+    const activeTournaments = overrideTournaments || tournaments;
+    const activeMatches = overrideMatches || matches;
+    const tour = activeTournaments.find(t => t.id === tournamentId);
     if (!tour) return [];
 
     const standingsMap: Record<string, StandingRow> = {};
@@ -3498,7 +4369,7 @@ export default function App() {
 
     const activeTeamIds = new Set(targetTeams.map(t => t.teamId));
 
-    const tourPlayedMatches = matches.filter(m => 
+    const tourPlayedMatches = activeMatches.filter(m => 
       m.tournamentId === tournamentId && 
       m.played && 
       m.isLlave !== true &&
@@ -3619,14 +4490,18 @@ export default function App() {
         const team = teams.find(t => t.id === r.teamId);
         message += `${idx + 1}. ${team?.name || 'Equipo'} - ${r.points} Pts (${r.played}PJ | GD: ${r.goalDifference > 0 ? '+' : ''}${r.goalDifference})\n`;
       });
-    } else if (tour.type === 'GRUPOS') {
-      const groups = Array.from({ length: tour.numGroups || 2 }, (_, i) => String.fromCharCode(65 + i));
+    } else if (isGroupTournamentType(tour.type)) {
+      const groupCount = tour.type === 'SISTEMA_SUIZO' ? 2 : (tour.numGroups || 2);
+      const groups = Array.from({ length: groupCount }, (_, i) => String.fromCharCode(65 + i));
       groups.forEach(g => {
         message += `\n*GRUPO ${g}*\n`;
         const rows = calculateStandings(tour.id, g);
         rows.forEach((r, idx) => {
           const team = teams.find(t => t.id === r.teamId);
-          message += `${idx + 1}. ${team?.name || 'Equipo'} - ${r.points} Pts (GD: ${r.goalDifference > 0 ? '+' : ''}${r.goalDifference})\n`;
+          const zoneTag = tour.type === 'SISTEMA_SUIZO'
+            ? (idx < 2 ? ' [Cuartos]' : idx < 6 ? ' [Cruce]' : ' [Eliminado]')
+            : '';
+          message += `${idx + 1}. ${team?.name || 'Equipo'} - ${r.points} Pts (GD: ${r.goalDifference > 0 ? '+' : ''}${r.goalDifference})${zoneTag}\n`;
         });
       });
     } else {
@@ -3665,9 +4540,25 @@ export default function App() {
       const decodedStr = decodeURIComponent(escape(atob(importString.trim())));
       const parsed = JSON.parse(decodedStr);
 
-      if (parsed.teams && parsed.tournaments && parsed.matches) {
-        saveState(parsed.teams, parsed.tournaments, parsed.matches);
-        setImportStatus({ success: true, msg: '¡Base de datos importada exitosamente!' });
+      if (Array.isArray(parsed.teams) && Array.isArray(parsed.tournaments) && Array.isArray(parsed.matches)) {
+        commitCloudMutation(
+          {
+            opId: createOpId(),
+            type: 'IMPORT_STATE',
+            teams: parsed.teams,
+            tournaments: parsed.tournaments,
+            matches: parsed.matches,
+            clearTombstonesForImported: true
+          },
+          parsed.teams,
+          parsed.tournaments,
+          parsed.matches,
+          undefined,
+          undefined,
+          undefined,
+          true
+        );
+        setImportStatus({ success: true, msg: '¡Base de datos importada y sincronizada en la nube!' });
         setImportString('');
         setTimeout(() => setImportStatus(null), 4000);
       } else {
@@ -3678,11 +4569,102 @@ export default function App() {
     }
   };
 
+  const handleRestoreCloudBackup = async () => {
+    if (role !== 'admin') return;
+    try {
+      const backupSnap = await getDocFromServer(doc(db, 'app_state', 'backup'));
+      if (!backupSnap.exists()) {
+        setImportStatus({ success: false, msg: 'Aún no hay ningún respaldo automático guardado en la nube.' });
+        return;
+      }
+      const backupData: any = backupSnap.data();
+      const bTeams: Team[] = Array.isArray(backupData.teams) ? backupData.teams : [];
+      const bTours: Tournament[] = Array.isArray(backupData.tournaments) ? backupData.tournaments : [];
+      const bMatches: Match[] = Array.isArray(backupData.matches) ? backupData.matches : [];
+      if (bTeams.length === 0 && bTours.length === 0 && bMatches.length === 0) {
+        setImportStatus({ success: false, msg: 'El último respaldo automático está vacío.' });
+        return;
+      }
+      const backupDate = backupData.backupAt ? new Date(backupData.backupAt).toLocaleString('es-EC') : 'reciente';
+      showConfirm(
+        '¿Restaurar Respaldo Automático?',
+        `Se encontró una copia de seguridad (${backupDate}) con ${bTours.length} torneo(s), ${bTeams.length} club(es) y ${bMatches.length} partido(s). ¿Deseas restaurar estos datos ahora?`,
+        () => {
+          commitCloudMutation(
+            {
+              opId: createOpId(),
+              type: 'IMPORT_STATE',
+              teams: bTeams,
+              tournaments: bTours,
+              matches: bMatches,
+              clearTombstonesForImported: true
+            },
+            bTeams,
+            bTours,
+            bMatches,
+            'Se restauró el respaldo automático desde la nube.',
+            undefined,
+            undefined,
+            true
+          );
+          setImportStatus({ success: true, msg: '¡Respaldo automático restaurado exitosamente en todos los dispositivos!' });
+          setTimeout(() => setImportStatus(null), 5000);
+        },
+        'Restaurar Respaldo',
+        'Cancelar'
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, 'app_state/backup');
+      setImportStatus({ success: false, msg: 'No se pudo consultar el respaldo en la nube. Verifica tu conexión.' });
+    }
+  };
+
   const handleResetData = () => {
     showConfirm(
       '¿Restablecer Datos?',
-      '¿Está seguro de querer borrar todos los datos del torneo? Esta acción no se puede deshacer y reiniciará la base de datos en la nube.',
+      'Esta acción creará un respaldo automático en la nube antes de limpiar los torneos, clubes y partidos. Escribe BORRAR para confirmar.',
       async () => {
+        const now = Date.now();
+        lastLocalMutationAtRef.current = now;
+        lastStateTimestampRef.current = now;
+        if (transactionFlushTimerRef.current) {
+          clearTimeout(transactionFlushTimerRef.current);
+        }
+
+        const deadTeamIds = latestTeamsRef.current.map(t => t.id);
+        const deadTournamentIds = latestTournamentsRef.current.map(t => t.id);
+        const deadMatchIds = latestMatchesRef.current.map(m => m.id);
+        tombstonesRef.current = mergeTombstones(tombstonesRef.current, {
+          teamIds: deadTeamIds,
+          tournamentIds: deadTournamentIds,
+          matchIds: deadMatchIds
+        });
+        saveLocalTombstones(tombstonesRef.current);
+
+        pendingCloudOpsRef.current = [{ opId: createOpId(), type: 'RESET_ALL' }];
+        savePendingOps(pendingCloudOpsRef.current);
+
+        latestTeamsRef.current = [];
+        latestTournamentsRef.current = [];
+        latestMatchesRef.current = [];
+        latestNotificationsRef.current = [];
+        setTeams([]);
+        setTournaments([]);
+        setMatches([]);
+        setNotifications([]);
+        setActiveCloudNotif(null);
+        setSelectedTournamentId(null);
+
+        try {
+          localStorage.setItem('playgol_teams_cache', '[]');
+          localStorage.setItem('playgol_tournaments_cache', '[]');
+          localStorage.setItem('playgol_matches_cache', '[]');
+          localStorage.setItem('playgol_last_updated', String(now));
+          localStorage.removeItem('playgol_last_read_notif');
+        } catch {}
+
+        await flushCloudOps();
+
         try {
           const [teamSnap, tourSnap, matchSnap, notifSnap] = await Promise.all([
             getDocs(collection(db, 'teams')),
@@ -3697,13 +4679,11 @@ export default function App() {
           notifSnap.forEach(d => batch.delete(d.ref));
           batch.delete(doc(db, "metadata", "app_init"));
           await batch.commit();
-        } catch (err) {
-          console.error("Error resetting Firestore:", err);
-        }
-        window.location.reload();
+        } catch {}
       },
       'Borrar Todo',
-      'Cancelar'
+      'Cancelar',
+      'BORRAR'
     );
   };
 
@@ -3993,15 +4973,20 @@ export default function App() {
                   {currentTour.logoUrl ? (
                     <img src={currentTour.logoUrl} alt={currentTour.name} className="w-full h-full object-cover rounded-xl" />
                   ) : (
-                    currentTour.type === 'LIGA' ? '🏆' : currentTour.type === 'GRUPOS' ? '👥' : '⚔️'
+                    currentTour.type === 'LIGA' ? '🏆' : currentTour.type === 'SISTEMA_SUIZO' ? '👑' : currentTour.type === 'GRUPOS' ? '👥' : '⚔️'
                   )}
                 </div>
                 <div>
                   <h2 className="text-2xl font-extrabold text-white">{currentTour.name}</h2>
                   <div className="flex flex-wrap gap-2 mt-1">
                     <span className="text-[10px] font-bold uppercase bg-slate-800 text-slate-300 px-2.5 py-0.5 rounded border border-slate-700">
-                      TIPO: {currentTour.type}
+                      TIPO: {formatTournamentTypeLabel(currentTour.type)}
                     </span>
+                    {currentTour.type === 'SISTEMA_SUIZO' && (
+                      <span className="text-[10px] font-bold uppercase bg-amber-950 text-amber-300 px-2.5 py-0.5 rounded border border-amber-800/70">
+                        2 Grupos • 1°-2° Cuartos • 3°-6° Cruces • 7°+ Elim.
+                      </span>
+                    )}
                     {currentTour.type === 'GRUPOS' && (
                       <span className="text-[10px] font-bold uppercase bg-emerald-950 text-emerald-400 px-2.5 py-0.5 rounded border border-emerald-900">
                         {currentTour.numGroups} Grupos
@@ -4032,7 +5017,7 @@ export default function App() {
               >
                 Calendario de Partidos ({matches.filter(m => m.tournamentId === currentTour.id && m.isLlave !== true && m.round !== 'LLAVES').length})
               </button>
-              {(currentTour.type === 'LIGA' || currentTour.type === 'GRUPOS') && (
+              {(currentTour.type === 'LIGA' || isGroupTournamentType(currentTour.type)) && (
                 <button
                   onClick={() => setTournamentSubTab('table')}
                   className={`px-4 py-2.5 text-sm font-bold border-b-2 transition ${
@@ -4069,16 +5054,18 @@ export default function App() {
             </div>
 
             {/* SUB-VIEW: POSICIONES / STANDINGS */}
-            {tournamentSubTab === 'table' && (currentTour.type === 'LIGA' || currentTour.type === 'GRUPOS') && (
+            {tournamentSubTab === 'table' && (currentTour.type === 'LIGA' || isGroupTournamentType(currentTour.type)) && (
               <div className="space-y-6">
-                {currentTour.type === 'GRUPOS' ? (
+                {isGroupTournamentType(currentTour.type) ? (
                   // Multiple Group Standings
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                    {Array.from({ length: currentTour.numGroups || 2 }, (_, i) => String.fromCharCode(65 + i)).map(g => (
+                    {Array.from({ length: currentTour.type === 'SISTEMA_SUIZO' ? 2 : (currentTour.numGroups || 2) }, (_, i) => String.fromCharCode(65 + i)).map(g => (
                       <div key={g} className="bg-slate-900 rounded-2xl border border-slate-800 p-4">
                         <h3 className="text-lg font-extrabold text-emerald-400 mb-3 border-b border-slate-800 pb-1 flex justify-between items-center">
                           <span>Grupo {g}</span>
-                          <span className="text-xs text-slate-400 font-normal">Fase Regular</span>
+                          <span className="text-xs text-slate-400 font-normal">
+                            {currentTour.type === 'SISTEMA_SUIZO' ? 'Sistema Suizo' : 'Fase Regular'}
+                          </span>
                         </h3>
                         {renderStandingsTable(currentTour.id, g)}
                       </div>
@@ -4172,10 +5159,10 @@ export default function App() {
                           type="button"
                           onClick={() => setShowFormatoSuizoModal(true)}
                           className="px-4 py-2.5 bg-gradient-to-r from-amber-500 via-emerald-500 to-green-500 hover:from-amber-400 hover:to-emerald-400 text-slate-950 text-xs font-black rounded-xl flex items-center gap-2 shadow-lg shadow-amber-950/40 transition cursor-pointer transform hover:-translate-y-0.5"
-                          title="Configurar y generar torneo con Formato Suizo (14 Equipos - 2 Grupos de 7)"
+                          title="Configurar y generar llaves con Sistema Suizo (2 Grupos: 1°-2° directo a Cuartos, 3°-6° cruces cruzados, 7°+ eliminados)"
                         >
                           <Crown className="w-4 h-4 text-slate-950 fill-current" />
-                          <span>🏆 Formato Suizo (14 Equipos)</span>
+                          <span>👑 Sistema Suizo (2 Grupos)</span>
                         </button>
 
                         <button
@@ -4543,8 +5530,18 @@ export default function App() {
                     );
                   }
 
+                  const filteredLlaveMatches = tourLlaveMatches.filter(m => {
+                    const r = (m.round || '').toLowerCase();
+                    if (llaveStageFilter === 'SUIZO') return r.includes('suizo') || r.includes('cruce');
+                    if (llaveStageFilter === 'OCTAVOS') return r.includes('octav');
+                    if (llaveStageFilter === 'CUARTOS') return r.includes('cuart');
+                    if (llaveStageFilter === 'SEMIS') return r.includes('semi');
+                    if (llaveStageFilter === 'FINAL') return r.includes('final') && !r.includes('semi') && !r.includes('cuart') && !r.includes('octav');
+                    return true;
+                  });
+
                   // Group matches by Phase / Round
-                  const groupedPhases = tourLlaveMatches.reduce((acc, m) => {
+                  const groupedPhases = filteredLlaveMatches.reduce((acc, m) => {
                     const phase = m.round || 'Fase Eliminatoria';
                     if (!acc[phase]) acc[phase] = [];
                     acc[phase].push(m);
@@ -4690,8 +5687,22 @@ export default function App() {
                                             '¿Eliminar Llave?',
                                             '¿Está seguro de querer eliminar este enfrentamiento permanentemente?',
                                             () => {
-                                              const updatedMatches = matches.filter(m => m.id !== match.id);
-                                              saveState(teams, tournaments, updatedMatches);
+                                              realtimeSync.publishAction({
+                                                type: 'MATCH_DELETE',
+                                                matchId: match.id,
+                                                timestamp: Date.now()
+                                              });
+                                              const updatedMatches = latestMatchesRef.current.filter(m => m.id !== match.id);
+                                              commitCloudMutation(
+                                                { opId: createOpId(), type: 'DELETE_MATCH', matchId: match.id },
+                                                latestTeamsRef.current,
+                                                latestTournamentsRef.current,
+                                                updatedMatches,
+                                                undefined,
+                                                undefined,
+                                                { matchIds: [match.id] },
+                                                true
+                                              );
                                             }
                                           );
                                         }}
@@ -4893,7 +5904,7 @@ export default function App() {
                           <div className="flex items-center justify-between mb-3">
                             <div className="flex items-center gap-1.5">
                               <span className="text-[9px] font-black uppercase px-2 py-0.5 rounded bg-emerald-950 text-emerald-400 border border-emerald-900/40">
-                                {tour.type}
+                                {formatTournamentTypeLabel(tour.type)}
                               </span>
                               {role !== 'admin' && (!!tour.adminPassword || !!tour.visitorPassword) && (
                                 <span className={`text-[9px] font-black uppercase px-1.5 py-0.5 rounded flex items-center gap-1 border ${
@@ -4944,7 +5955,7 @@ export default function App() {
                               />
                             ) : (
                               <div className="w-12 h-12 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-center text-2xl">
-                                {tour.type === 'LIGA' ? '🏆' : tour.type === 'GRUPOS' ? '👥' : '⚔️'}
+                                {tour.type === 'LIGA' ? '🏆' : tour.type === 'SISTEMA_SUIZO' ? '👑' : tour.type === 'GRUPOS' ? '👥' : '⚔️'}
                               </div>
                             )}
                             <h4 className="text-lg font-bold text-white transition">
@@ -5057,41 +6068,100 @@ export default function App() {
 
             {/* TAB CONTENT: COMPARTIR */}
             {activeTab === 'share' && (
-              <div className="max-w-xl mx-auto bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 space-y-6 text-center relative overflow-hidden">
-                <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-emerald-500 via-green-400 to-emerald-600" />
-                
-                <div className="space-y-2">
-                  <h3 className="text-2xl font-extrabold text-white">Compartir PlayGol</h3>
-                  <p className="text-sm text-slate-400">Invita a otros a seguir el torneo, ver las tablas de posiciones y resultados en tiempo real.</p>
-                </div>
-
-                <div className="flex flex-col items-center justify-center gap-4 py-4">
-                  {/* QR Code */}
-                  <div className="bg-white p-4 rounded-2xl shadow-xl shadow-slate-950/50 border border-slate-200 transform hover:scale-105 transition duration-300">
-                    <img 
-                      src={`https://api.qrserver.com/v1/create-qr-code/?size=200x200&color=020617&data=${encodeURIComponent(window.location.href)}`}
-                      alt="PlayGol QR Code"
-                      className="w-44 h-44"
-                      referrerPolicy="no-referrer"
-                    />
+              <div className="max-w-xl mx-auto space-y-6">
+                <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 space-y-6 text-center relative overflow-hidden">
+                  <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-emerald-500 via-green-400 to-emerald-600" />
+                  
+                  <div className="space-y-2">
+                    <h3 className="text-2xl font-extrabold text-white">Compartir PlayGol</h3>
+                    <p className="text-sm text-slate-400">Invita a otros a seguir el torneo, ver las tablas de posiciones y resultados en tiempo real.</p>
                   </div>
-                  <p className="text-xs text-slate-500 font-mono">Escanea este código QR con la cámara de tu móvil para abrir la app</p>
+
+                  <div className="flex flex-col items-center justify-center gap-4 py-4">
+                    {/* QR Code */}
+                    <div className="bg-white p-4 rounded-2xl shadow-xl shadow-slate-950/50 border border-slate-200 transform hover:scale-105 transition duration-300">
+                      <img 
+                        src={`https://api.qrserver.com/v1/create-qr-code/?size=200x200&color=020617&data=${encodeURIComponent(window.location.href)}`}
+                        alt="PlayGol QR Code"
+                        className="w-44 h-44"
+                        referrerPolicy="no-referrer"
+                      />
+                    </div>
+                    <p className="text-xs text-slate-500 font-mono">Escanea este código QR con la cámara de tu móvil para abrir la app</p>
+                  </div>
+
+                  <div className="space-y-3 pt-4 border-t border-slate-800/60">
+                    <button
+                      onClick={() => {
+                        const appUrl = window.location.href;
+                        const message = `🏆 *¡Te invito a seguir los torneos de fútbol en PlayGol!* ⚽\n\nEntra aquí para ver tablas de posiciones, resultados y partidos en vivo:\n🔗 ${appUrl}`;
+                        const url = `https://wa.me/?text=${encodeURIComponent(message)}`;
+                        window.open(url, '_blank');
+                      }}
+                      className="w-full sm:w-auto px-8 py-3 bg-green-600 hover:bg-green-500 text-white font-bold rounded-xl flex items-center justify-center gap-2 transition shadow-lg shadow-green-950/45 cursor-pointer mx-auto"
+                    >
+                      <Share2 className="w-5 h-5" /> Compartir Enlace por WhatsApp
+                    </button>
+                    <p className="text-[10px] text-slate-500">También puedes copiar la URL de tu navegador y compartirla directamente.</p>
+                  </div>
                 </div>
 
-                <div className="space-y-3 pt-4 border-t border-slate-800/60">
-                  <button
-                    onClick={() => {
-                      const appUrl = window.location.href;
-                      const message = `🏆 *¡Te invito a seguir los torneos de fútbol en PlayGol!* ⚽\n\nEntra aquí para ver tablas de posiciones, resultados y partidos en vivo:\n🔗 ${appUrl}`;
-                      const url = `https://wa.me/?text=${encodeURIComponent(message)}`;
-                      window.open(url, '_blank');
-                    }}
-                    className="w-full sm:w-auto px-8 py-3 bg-green-600 hover:bg-green-500 text-white font-bold rounded-xl flex items-center justify-center gap-2 transition shadow-lg shadow-green-950/45 cursor-pointer mx-auto"
-                  >
-                    <Share2 className="w-5 h-5" /> Compartir Enlace por WhatsApp
-                  </button>
-                  <p className="text-[10px] text-slate-500">También puedes copiar la URL de tu navegador y compartirla directamente.</p>
-                </div>
+                {role === 'admin' && (
+                  <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 space-y-5 relative overflow-hidden">
+                    <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-amber-500 via-emerald-500 to-cyan-500" />
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <h4 className="text-base font-extrabold text-white flex items-center gap-2">
+                          <Shield className="w-4 h-4 text-emerald-400" />
+                          Respaldo y Protección de Datos en la Nube
+                        </h4>
+                        <p className="text-xs text-slate-400 mt-1">
+                          Cada eliminación importante guarda un respaldo automático en la nube antes de aplicarse.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <button
+                        type="button"
+                        onClick={handleRestoreCloudBackup}
+                        className="py-2.5 px-4 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 text-xs font-bold rounded-xl flex items-center justify-center gap-2 transition cursor-pointer"
+                      >
+                        <RefreshCw className="w-4 h-4" /> Restaurar Último Respaldo
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleExportState}
+                        className="py-2.5 px-4 bg-slate-850 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-bold rounded-xl flex items-center justify-center gap-2 transition cursor-pointer"
+                      >
+                        {copyStatus ? <Check className="w-4 h-4 text-emerald-400" /> : <Download className="w-4 h-4 text-emerald-400" />}
+                        {copyStatus ? '¡Código Copiado!' : 'Copiar Respaldo Manual'}
+                      </button>
+                    </div>
+
+                    <form onSubmit={handleImportState} className="space-y-2.5 pt-3 border-t border-slate-800/70">
+                      <label className="block text-[11px] font-bold text-slate-300">Importar Respaldo Manual</label>
+                      <textarea
+                        rows={2}
+                        placeholder="Pega aquí el código de respaldo exportado..."
+                        className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl focus:border-emerald-500 text-slate-200 text-xs focus:outline-none"
+                        value={importString}
+                        onChange={(e) => setImportString(e.target.value)}
+                      />
+                      {importStatus && (
+                        <p className={`text-xs font-semibold ${importStatus.success ? 'text-emerald-400' : 'text-red-400'}`}>
+                          {importStatus.msg}
+                        </p>
+                      )}
+                      <button
+                        type="submit"
+                        className="w-full py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl flex items-center justify-center gap-2 transition cursor-pointer"
+                      >
+                        <Upload className="w-4 h-4" /> Restaurar desde Código
+                      </button>
+                    </form>
+                  </div>
+                )}
               </div>
             )}
 
@@ -5253,14 +6323,21 @@ export default function App() {
                   {[
                     { id: 'LIGA', label: 'LIGA (Todos vs Todos)' },
                     { id: 'GRUPOS', label: 'GRUPOS' },
+                    { id: 'SISTEMA_SUIZO', label: '👑 Sistema Suizo' },
                     { id: 'ELIMINACION_DIRECTA', label: 'Eliminación Directa' },
                     { id: 'FASE_FINAL', label: 'FASE FINAL (Directa)' }
                   ].map(opt => (
                     <button
                       key={opt.id}
                       type="button"
-                      onClick={() => setNewTournament(prev => ({ ...prev, type: opt.id as TournamentType }))}
-                      className={`p-2.5 text-xs font-bold rounded-xl border text-center transition ${
+                      onClick={() => setNewTournament(prev => ({
+                        ...prev,
+                        type: opt.id as TournamentType,
+                        numGroups: opt.id === 'SISTEMA_SUIZO' ? 2 : prev.numGroups
+                      }))}
+                      className={`p-2.5 text-xs font-bold rounded-xl border text-center transition cursor-pointer ${
+                        opt.id === 'SISTEMA_SUIZO' ? 'col-span-2' : ''
+                      } ${
                         newTournament.type === opt.id
                           ? 'bg-emerald-600 text-white border-emerald-500 shadow-md'
                           : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-slate-200'
@@ -5288,6 +6365,18 @@ export default function App() {
                 </div>
               )}
 
+              {newTournament.type === 'SISTEMA_SUIZO' && (
+                <div className="p-3.5 bg-amber-500/10 border border-amber-500/30 rounded-2xl flex items-start gap-2.5">
+                  <Crown className="w-4 h-4 text-amber-400 flex-shrink-0 mt-0.5" />
+                  <div className="text-[11px] text-slate-300 leading-relaxed space-y-1">
+                    <div className="font-black text-amber-300 uppercase tracking-wide">Reglas del Sistema Suizo (2 Grupos: A y B)</div>
+                    <p>• <strong className="text-emerald-400">1° y 2° de cada grupo:</strong> Pasan directo a Cuartos de Final.</p>
+                    <p>• <strong className="text-amber-300">Del 3° al 6°:</strong> Se enfrentan cruzados entre grupos (3°A vs 6°B, 4°A vs 5°B, 3°B vs 6°A, 4°B vs 5°A).</p>
+                    <p>• <strong className="text-red-400">Del 7° en adelante:</strong> Quedan eliminados directamente.</p>
+                  </div>
+                </div>
+              )}
+
               {newTournament.type === 'GRUPOS' && (
                 <div className="space-y-2">
                   <div>
@@ -5305,7 +6394,7 @@ export default function App() {
                   <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl flex items-start gap-2.5">
                     <Crown className="w-4 h-4 text-amber-400 flex-shrink-0 mt-0.5" />
                     <div className="text-[11px] text-slate-300 leading-relaxed">
-                      <strong className="text-amber-300">¿Vas a usar Formato Suizo (14 Equipos)?</strong> Configura <strong className="text-white">2 Grupos</strong> (de 7 equipos cada uno). Dentro del torneo, en la pestaña <strong className="text-emerald-400">LLAVES</strong> tendrás la opción para generar el Formato Suizo completo con cruces 3A vs 6B, 4A vs 5B y clasificación directa a Cuartos.
+                      <strong className="text-amber-300">¿Vas a usar Sistema Suizo?</strong> También puedes seleccionarlo arriba directamente como formato principal, o usar 2 Grupos y generarlo desde la pestaña <strong className="text-emerald-400">LLAVES</strong>.
                     </div>
                   </div>
                 </div>
@@ -5456,8 +6545,8 @@ export default function App() {
                 </select>
               </div>
 
-              {/* If tournament type is GRUPOS, select group */}
-              {currentTour.type === 'GRUPOS' && (
+              {/* If tournament type is GRUPOS or SISTEMA_SUIZO, select group */}
+              {isGroupTournamentType(currentTour.type) && (
                 <div>
                   <label className="block text-xs font-semibold text-slate-400 mb-1.5">Grupo Correspondiente</label>
                   <select
@@ -5465,7 +6554,7 @@ export default function App() {
                     value={assignTeamState.group}
                     onChange={(e) => setAssignTeamState(prev => ({ ...prev, group: e.target.value }))}
                   >
-                    {Array.from({ length: currentTour.numGroups || 2 }, (_, i) => String.fromCharCode(65 + i)).map(g => (
+                    {Array.from({ length: currentTour.type === 'SISTEMA_SUIZO' ? 2 : (currentTour.numGroups || 2) }, (_, i) => String.fromCharCode(65 + i)).map(g => (
                       <option key={g} value={g}>Grupo {g}</option>
                     ))}
                   </select>
@@ -5594,8 +6683,8 @@ export default function App() {
 
             <form onSubmit={handleCreateManualMatch} className="space-y-4">
               
-              {/* If tournament is GRUPOS, select group first */}
-              {currentTour.type === 'GRUPOS' && (
+              {/* If tournament is GRUPOS or SISTEMA_SUIZO, select group first */}
+              {isGroupTournamentType(currentTour.type) && (
                 <div>
                   <label className="block text-xs font-semibold text-slate-400 mb-1.5">Grupo</label>
                   <select
@@ -5610,7 +6699,7 @@ export default function App() {
                       }));
                     }}
                   >
-                    {Array.from({ length: currentTour.numGroups || 2 }, (_, i) => String.fromCharCode(65 + i)).map(g => (
+                    {Array.from({ length: currentTour.type === 'SISTEMA_SUIZO' ? 2 : (currentTour.numGroups || 2) }, (_, i) => String.fromCharCode(65 + i)).map(g => (
                       <option key={g} value={g}>Grupo {g}</option>
                     ))}
                   </select>
@@ -5643,7 +6732,7 @@ export default function App() {
                   {(() => {
                     const tourTeams = currentTour.teams || [];
                     let available = tourTeams
-                      .filter(tt => currentTour.type !== 'GRUPOS' || !tt.group || tt.group === newMatchState.group)
+                      .filter(tt => !isGroupTournamentType(currentTour.type) || !tt.group || tt.group === newMatchState.group)
                       .map(tt => teams.find(t => t.id === tt.teamId))
                       .filter((t): t is Team => Boolean(t));
 
@@ -5671,7 +6760,7 @@ export default function App() {
                   {(() => {
                     const tourTeams = currentTour.teams || [];
                     let available = tourTeams
-                      .filter(tt => currentTour.type !== 'GRUPOS' || !tt.group || tt.group === newMatchState.group)
+                      .filter(tt => !isGroupTournamentType(currentTour.type) || !tt.group || tt.group === newMatchState.group)
                       .map(tt => teams.find(t => t.id === tt.teamId))
                       .filter((t): t is Team => Boolean(t));
 
@@ -5690,7 +6779,7 @@ export default function App() {
 
               {/* Optional Free Team Selection (Only when the tournament or group team count is ODD) */}
               {(() => {
-                const groupTeamsCount = currentTour.type === 'GRUPOS'
+                const groupTeamsCount = isGroupTournamentType(currentTour.type)
                   ? currentTour.teams.filter(tt => tt.group === newMatchState.group).length
                   : currentTour.teams.length;
                 return groupTeamsCount % 2 !== 0;
@@ -5706,7 +6795,7 @@ export default function App() {
                     {(() => {
                       const tourTeams = currentTour.teams || [];
                       let available = tourTeams
-                        .filter(tt => currentTour.type !== 'GRUPOS' || !tt.group || tt.group === newMatchState.group)
+                        .filter(tt => !isGroupTournamentType(currentTour.type) || !tt.group || tt.group === newMatchState.group)
                         .map(tt => teams.find(t => t.id === tt.teamId))
                         .filter((t): t is Team => Boolean(t));
 
@@ -6085,14 +7174,21 @@ export default function App() {
                   {[
                     { id: 'LIGA', label: 'LIGA (Todos vs Todos)' },
                     { id: 'GRUPOS', label: 'GRUPOS' },
+                    { id: 'SISTEMA_SUIZO', label: '👑 Sistema Suizo' },
                     { id: 'ELIMINACION_DIRECTA', label: 'Eliminación Directa' },
                     { id: 'FASE_FINAL', label: 'FASE FINAL (Directa)' }
                   ].map(opt => (
                     <button
                       key={opt.id}
                       type="button"
-                      onClick={() => setEditingTournament(prev => prev ? ({ ...prev, type: opt.id as TournamentType }) : null)}
-                      className={`p-2.5 text-xs font-bold rounded-xl border text-center transition ${
+                      onClick={() => setEditingTournament(prev => prev ? ({
+                        ...prev,
+                        type: opt.id as TournamentType,
+                        numGroups: opt.id === 'SISTEMA_SUIZO' ? 2 : prev.numGroups
+                      }) : null)}
+                      className={`p-2.5 text-xs font-bold rounded-xl border text-center transition cursor-pointer ${
+                        opt.id === 'SISTEMA_SUIZO' ? 'col-span-2' : ''
+                      } ${
                         editingTournament.type === opt.id
                           ? 'bg-emerald-600 text-white border-emerald-500 shadow-md'
                           : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-slate-200'
@@ -6116,6 +7212,13 @@ export default function App() {
                     value={editingTournament.numTeams || ''}
                     onChange={(e) => setEditingTournament(prev => prev ? ({ ...prev, numTeams: Number(e.target.value) }) : null)}
                   />
+                </div>
+              )}
+
+              {editingTournament.type === 'SISTEMA_SUIZO' && (
+                <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl text-[11px] text-slate-300 leading-relaxed">
+                  <strong className="text-amber-300 block mb-0.5">Sistema Suizo (2 Grupos: A y B)</strong>
+                  1° y 2° pasan directo a Cuartos • 3° al 6° juegan cruces cruzados • 7° en adelante eliminados.
                 </div>
               )}
 
@@ -6248,8 +7351,8 @@ export default function App() {
                 />
               </div>
 
-              {/* Group selection (only if GROUPS) */}
-              {currentTour && currentTour.type === 'GRUPOS' && editingMatchDetails.round !== 'LLAVES' && (
+              {/* Group selection (only if GRUPOS or SISTEMA_SUIZO) */}
+              {currentTour && isGroupTournamentType(currentTour.type) && editingMatchDetails.round !== 'LLAVES' && (
                 <div>
                   <label className="block text-xs font-semibold text-slate-400 mb-1.5">Grupo del Partido</label>
                   <select
@@ -6264,7 +7367,7 @@ export default function App() {
                       }));
                     }}
                   >
-                    {Array.from({ length: currentTour.numGroups || 2 }, (_, i) => String.fromCharCode(65 + i)).map(g => (
+                    {Array.from({ length: currentTour.type === 'SISTEMA_SUIZO' ? 2 : (currentTour.numGroups || 2) }, (_, i) => String.fromCharCode(65 + i)).map(g => (
                       <option key={g} value={g}>Grupo {g}</option>
                     ))}
                   </select>
@@ -6308,7 +7411,7 @@ export default function App() {
                     const tourTeams = currentTour.teams || [];
                     let available = (editingMatchDetails.round === 'LLAVES'
                       ? tourTeams
-                      : tourTeams.filter(tt => currentTour.type !== 'GRUPOS' || !tt.group || tt.group === matchDetailsState.group)
+                      : tourTeams.filter(tt => !isGroupTournamentType(currentTour.type) || !tt.group || tt.group === matchDetailsState.group)
                     )
                       .map(tt => teams.find(t => t.id === tt.teamId))
                       .filter((t): t is Team => Boolean(t));
@@ -6340,7 +7443,7 @@ export default function App() {
                     const tourTeams = currentTour.teams || [];
                     let available = (editingMatchDetails.round === 'LLAVES'
                       ? tourTeams
-                      : tourTeams.filter(tt => currentTour.type !== 'GRUPOS' || !tt.group || tt.group === matchDetailsState.group)
+                      : tourTeams.filter(tt => !isGroupTournamentType(currentTour.type) || !tt.group || tt.group === matchDetailsState.group)
                     )
                       .map(tt => teams.find(t => t.id === tt.teamId))
                       .filter((t): t is Team => Boolean(t));
@@ -6360,7 +7463,7 @@ export default function App() {
 
               {/* Optional Free Team Selection (Only when the tournament or group team count is ODD) */}
               {currentTour && (() => {
-                const groupTeamsCount = currentTour.type === 'GRUPOS'
+                const groupTeamsCount = isGroupTournamentType(currentTour.type)
                   ? currentTour.teams.filter(tt => tt.group === matchDetailsState.group).length
                   : currentTour.teams.length;
                 return groupTeamsCount % 2 !== 0;
@@ -6374,7 +7477,7 @@ export default function App() {
                   >
                     <option value="">-- Ninguno / Sin Equipo Libre --</option>
                     {currentTour.teams
-                      .filter(tt => currentTour.type !== 'GRUPOS' || tt.group === matchDetailsState.group)
+                      .filter(tt => !isGroupTournamentType(currentTour.type) || tt.group === matchDetailsState.group)
                       .map(tt => {
                         const team = teams.find(t => t.id === tt.teamId);
                         return team ? <option key={team.id} value={team.id}>{team.name}</option> : null;
@@ -6495,20 +7598,36 @@ export default function App() {
           <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-sm p-6 relative overflow-hidden shadow-2xl">
             <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-red-500 to-orange-500" />
             <h3 className="text-base font-extrabold text-white mb-2">{confirmModalState.title}</h3>
-            <p className="text-xs text-slate-400 mb-6 leading-relaxed">{confirmModalState.message}</p>
+            <p className="text-xs text-slate-400 mb-4 leading-relaxed">{confirmModalState.message}</p>
+
+            {confirmModalState.requireText && (
+              <div className="mb-4">
+                <input
+                  type="text"
+                  placeholder={`Escribe ${confirmModalState.requireText} para confirmar`}
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl focus:border-red-500 text-slate-200 text-xs focus:outline-none uppercase"
+                  value={confirmTypedText}
+                  onChange={(e) => setConfirmTypedText(e.target.value)}
+                />
+              </div>
+            )}
 
             <div className="flex gap-2">
               <button
                 type="button"
-                onClick={() => setConfirmModalState(null)}
+                onClick={() => {
+                  setConfirmTypedText('');
+                  setConfirmModalState(null);
+                }}
                 className="flex-1 py-2 bg-slate-850 hover:bg-slate-800 text-slate-300 text-xs font-bold rounded-xl transition"
               >
                 {confirmModalState.cancelText}
               </button>
               <button
                 type="button"
+                disabled={Boolean(confirmModalState.requireText && confirmTypedText.trim().toUpperCase() !== confirmModalState.requireText)}
                 onClick={confirmModalState.onConfirm}
-                className="flex-1 py-2 bg-red-600 hover:bg-red-500 text-white text-xs font-bold rounded-xl transition"
+                className="flex-1 py-2 bg-red-600 hover:bg-red-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-bold rounded-xl transition"
               >
                 {confirmModalState.confirmText}
               </button>
@@ -7157,10 +8276,10 @@ export default function App() {
                   <div>
                     <div className="flex items-center gap-2">
                       <h3 className="text-base sm:text-lg font-black text-white uppercase tracking-wider">
-                        Formato Suizo (14 Equipos)
+                        Sistema Suizo (2 Grupos)
                       </h3>
                       <span className="px-2 py-0.5 text-[10px] font-black rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30">
-                        2 Grupos de 7
+                        Grupo A y B
                       </span>
                     </div>
                     <p className="text-xs text-slate-400 mt-0.5">
@@ -7186,7 +8305,7 @@ export default function App() {
                 <div className="flex items-center gap-2 mb-3">
                   <Sparkles className="w-4 h-4 text-amber-400" />
                   <span className="text-xs font-black uppercase tracking-wider text-slate-200">
-                    Reglas Oficiales del Formato Suizo (14 Equipos):
+                    Reglas Oficiales del Sistema Suizo:
                   </span>
                 </div>
 
@@ -7214,10 +8333,10 @@ export default function App() {
 
                   <div className="p-3 bg-slate-900/90 rounded-xl border border-red-500/30 space-y-1">
                     <span className="font-black text-red-400 flex items-center gap-1.5 text-[11px] uppercase tracking-wide">
-                      <Trash2 className="w-3.5 h-3.5" /> 7° de cada grupo
+                      <Trash2 className="w-3.5 h-3.5" /> Del 7° en adelante
                     </span>
                     <p className="text-slate-300 font-bold">Quedan ELIMINADOS</p>
-                    <p className="text-[11px] text-slate-400">El último de la tabla (7° lugar de cada grupo) queda automáticamente fuera del torneo.</p>
+                    <p className="text-[11px] text-slate-400">Los equipos ubicados desde el 7° puesto hacia abajo en cada grupo quedan eliminados directamente.</p>
                   </div>
                 </div>
 
@@ -7509,6 +8628,8 @@ export default function App() {
   // --- SUBCOMPONENTS: STANDINGS TABLE RENDERER ---
   function renderStandingsTable(tournamentId: string, groupFilter?: string) {
     const rows = calculateStandings(tournamentId, groupFilter);
+    const tour = tournaments.find(t => t.id === tournamentId);
+    const isSuizo = tour?.type === 'SISTEMA_SUIZO';
 
     if (rows.length === 0) {
       return (
@@ -7519,48 +8640,80 @@ export default function App() {
     }
 
     return (
-      <div className="overflow-x-auto">
-        <table className="w-full text-left border-collapse text-xs">
-          <thead>
-            <tr className="border-b border-slate-850 text-slate-400 font-semibold">
-              <th className="py-2.5 px-2 text-center w-8">#</th>
-              <th className="py-2.5 px-2">Equipo</th>
-              <th className="py-2.5 px-2 text-center w-10">PJ</th>
-              <th className="py-2.5 px-2 text-center w-8">PG</th>
-              <th className="py-2.5 px-2 text-center w-8">PE</th>
-              <th className="py-2.5 px-2 text-center w-8">PP</th>
-              <th className="py-2.5 px-2 text-center w-12 hidden sm:table-cell">GF:GC</th>
-              <th className="py-2.5 px-2 text-center w-10">DG</th>
-              <th className="py-2.5 px-2 text-center w-12 font-bold text-emerald-400">PTS</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((r, idx) => {
-              const team = teams.find(t => t.id === r.teamId);
-              if (!team) return null;
-              return (
-                <tr key={r.teamId} className="border-b border-slate-850/50 hover:bg-slate-800/20 transition">
-                  <td className="py-2.5 px-2 text-center font-bold text-slate-400">
-                    {idx + 1}
-                  </td>
-                  <td className="py-2.5 px-2 font-bold text-white flex items-center gap-2">
-                    {renderTeamBadge(team, 'w-6 h-6')}
-                    <span className="truncate max-w-[120px] sm:max-w-none">{team.name}</span>
-                  </td>
-                  <td className="py-2.5 px-2 text-center font-medium text-slate-300">{r.played}</td>
-                  <td className="py-2.5 px-2 text-center text-slate-400">{r.won}</td>
-                  <td className="py-2.5 px-2 text-center text-slate-400">{r.drawn}</td>
-                  <td className="py-2.5 px-2 text-center text-slate-400">{r.lost}</td>
-                  <td className="py-2.5 px-2 text-center text-slate-500 hidden sm:table-cell">{r.goalsFor}:{r.goalsAgainst}</td>
-                  <td className={`py-2.5 px-2 text-center font-bold ${r.goalDifference > 0 ? 'text-green-400' : r.goalDifference < 0 ? 'text-red-400' : 'text-slate-400'}`}>
-                    {r.goalDifference > 0 ? `+${r.goalDifference}` : r.goalDifference}
-                  </td>
-                  <td className="py-2.5 px-2 text-center font-black text-emerald-400 text-sm">{r.points}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+      <div className="space-y-2.5">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-slate-850 text-slate-400 font-semibold">
+                <th className="py-2.5 px-2 text-center w-8">#</th>
+                <th className="py-2.5 px-2">Equipo</th>
+                <th className="py-2.5 px-2 text-center w-10">PJ</th>
+                <th className="py-2.5 px-2 text-center w-8">PG</th>
+                <th className="py-2.5 px-2 text-center w-8">PE</th>
+                <th className="py-2.5 px-2 text-center w-8">PP</th>
+                <th className="py-2.5 px-2 text-center w-12 hidden sm:table-cell">GF:GC</th>
+                <th className="py-2.5 px-2 text-center w-10">DG</th>
+                <th className="py-2.5 px-2 text-center w-12 font-bold text-emerald-400">PTS</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r, idx) => {
+                const team = teams.find(t => t.id === r.teamId);
+                if (!team) return null;
+                const rank = idx + 1;
+                const suizoRowClass = !isSuizo
+                  ? ''
+                  : rank <= 2
+                    ? 'bg-emerald-950/20 border-l-2 border-l-emerald-500'
+                    : rank <= 6
+                      ? 'bg-amber-950/15 border-l-2 border-l-amber-500'
+                      : 'bg-red-950/15 border-l-2 border-l-red-500/80 opacity-80';
+                return (
+                  <tr key={r.teamId} className={`border-b border-slate-850/50 hover:bg-slate-800/20 transition ${suizoRowClass}`}>
+                    <td className={`py-2.5 px-2 text-center font-bold ${
+                      isSuizo
+                        ? rank <= 2 ? 'text-emerald-400' : rank <= 6 ? 'text-amber-400' : 'text-red-400'
+                        : 'text-slate-400'
+                    }`}>
+                      {rank}
+                    </td>
+                    <td className="py-2.5 px-2 font-bold text-white flex items-center gap-2">
+                      {renderTeamBadge(team, 'w-6 h-6')}
+                      <span className="truncate max-w-[110px] sm:max-w-none">{team.name}</span>
+                      {isSuizo && (
+                        <span className={`text-[9px] font-black px-1.5 py-0.5 rounded uppercase flex-shrink-0 ${
+                          rank <= 2
+                            ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
+                            : rank <= 6
+                              ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                              : 'bg-red-500/15 text-red-400 border border-red-500/30'
+                        }`}>
+                          {rank <= 2 ? 'Cuartos' : rank <= 6 ? 'Cruce' : 'Elim.'}
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-2 text-center font-medium text-slate-300">{r.played}</td>
+                    <td className="py-2.5 px-2 text-center text-slate-400">{r.won}</td>
+                    <td className="py-2.5 px-2 text-center text-slate-400">{r.drawn}</td>
+                    <td className="py-2.5 px-2 text-center text-slate-400">{r.lost}</td>
+                    <td className="py-2.5 px-2 text-center text-slate-500 hidden sm:table-cell">{r.goalsFor}:{r.goalsAgainst}</td>
+                    <td className={`py-2.5 px-2 text-center font-bold ${r.goalDifference > 0 ? 'text-green-400' : r.goalDifference < 0 ? 'text-red-400' : 'text-slate-400'}`}>
+                      {r.goalDifference > 0 ? `+${r.goalDifference}` : r.goalDifference}
+                    </td>
+                    <td className="py-2.5 px-2 text-center font-black text-emerald-400 text-sm">{r.points}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+        {isSuizo && (
+          <div className="flex flex-wrap items-center gap-3 pt-1 text-[10px] text-slate-400">
+            <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-emerald-500" /> 1°-2° Directo a Cuartos</span>
+            <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-amber-500" /> 3°-6° Cruces Cruzados</span>
+            <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-red-500" /> 7°+ Eliminados</span>
+          </div>
+        )}
       </div>
     );
   }
@@ -7638,7 +8791,7 @@ export default function App() {
                     }`}
                   >
                     {/* Header Bar for Match Meta details (Time, Venue, Group) */}
-                    {(match.time || match.venue || (tour.type === 'GRUPOS' && match.group)) && (
+                    {(match.time || match.venue || (isGroupTournamentType(tour.type) && match.group)) && (
                       <div className="flex items-center justify-between gap-2 px-3.5 py-1.5 bg-slate-900/90 border-b border-slate-850/80 text-[10px] font-extrabold">
                         <div className="flex items-center gap-2 overflow-hidden min-w-0">
                           {match.time && (
@@ -7652,7 +8805,7 @@ export default function App() {
                             </span>
                           )}
                         </div>
-                        {tour.type === 'GRUPOS' && match.group && (
+                        {isGroupTournamentType(tour.type) && match.group && (
                           <span className="text-[9px] font-black text-emerald-400 bg-emerald-950/80 border border-emerald-900/50 px-2 py-0.5 rounded-md uppercase tracking-wider flex-shrink-0">
                             Grupo {match.group}
                           </span>
@@ -7752,7 +8905,7 @@ export default function App() {
                         <div key={item.matchId} className="flex items-center gap-2 bg-slate-950 border border-slate-850 px-3.5 py-1.5 rounded-xl text-xs shadow-sm">
                           {renderTeamBadge(fTeam, 'w-5 h-5')}
                           <span className="font-extrabold text-white">{fTeam.name}</span>
-                          {tour.type === 'GRUPOS' && item.group && (
+                          {isGroupTournamentType(tour.type) && item.group && (
                             <span className="text-[9px] font-extrabold text-emerald-400 bg-emerald-950/40 border border-emerald-900/30 px-1.5 py-0.5 rounded uppercase tracking-wider">
                               Grupo {item.group}
                             </span>

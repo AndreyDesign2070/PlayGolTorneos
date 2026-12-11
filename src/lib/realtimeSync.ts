@@ -4,10 +4,10 @@ const PRIMARY_BROKER = 'wss://broker.hivemq.com:8884/mqtt';
 const SECONDARY_BROKER = 'wss://broker.emqx.io:8084/mqtt';
 
 const APP_ID = '184d974d-929a-4d47-812c-35e4e28a3f4a';
-const TOPIC_ACTION = `playgol/v3/action/${APP_ID}`;
-const TOPIC_SYNC = `playgol/v3/sync/${APP_ID}`;
-const TOPIC_NOTIF = `playgol/v3/notif/${APP_ID}`;
-const TOPIC_REQ = `playgol/v3/req/${APP_ID}`;
+const TOPIC_ACTION = `playgol/v4/action/${APP_ID}`;
+const TOPIC_SYNC = `playgol/v4/sync/${APP_ID}`;
+const TOPIC_NOTIF = `playgol/v4/notif/${APP_ID}`;
+const TOPIC_REQ = `playgol/v4/req/${APP_ID}`;
 
 export interface SyncPayload {
   teams: any[];
@@ -22,10 +22,10 @@ export interface SyncPayload {
 export type RealtimeAction = 
   | { type: 'MATCH_SCORE_UPDATE'; matchId: string; tournamentId: string; scoreA: number | null; scoreB: number | null; penaltiesA?: number | null; penaltiesB?: number | null; played: boolean; notifText?: string; timestamp: number }
   | { type: 'MATCHES_UPDATE'; tournamentId?: string; matches: any[]; notifText?: string; timestamp: number }
-  | { type: 'MATCH_ADD'; match: any; timestamp: number }
-  | { type: 'MATCH_DELETE'; matchId: string; timestamp: number }
+  | { type: 'MATCH_ADD'; match: any; tournamentId?: string; notifText?: string; timestamp: number }
+  | { type: 'MATCH_DELETE'; matchId: string; tournamentId?: string; notifText?: string; timestamp: number }
   | { type: 'TOURNAMENT_CREATE'; tournament: any; matches?: any[]; notifText?: string; timestamp: number }
-  | { type: 'TOURNAMENT_UPDATE'; tournament: any; notifText?: string; timestamp: number }
+  | { type: 'TOURNAMENT_UPDATE'; tournament: any; tournamentId?: string; notifText?: string; timestamp: number }
   | { type: 'TOURNAMENT_DELETE'; tournamentId: string; notifText?: string; timestamp: number }
   | { type: 'TEAM_CREATE'; team: any; notifText?: string; timestamp: number }
   | { type: 'TEAM_UPDATE'; team: any; notifText?: string; timestamp: number }
@@ -64,12 +64,8 @@ class RealtimeSyncManager {
     });
 
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') {
-        if (!this.isConnected) {
-          this.reconnect();
-        } else {
-          this.requestSync();
-        }
+      if (document.visibilityState === 'visible' && !this.isConnected) {
+        this.reconnect();
       }
     });
 
@@ -102,12 +98,7 @@ class RealtimeSyncManager {
 
       this.client.on('connect', () => {
         this.isConnected = true;
-        this.client?.subscribe([TOPIC_ACTION, TOPIC_SYNC, TOPIC_NOTIF, TOPIC_REQ], { qos: 1 });
-
-        // Request latest state upon connecting from active peers
-        setTimeout(() => {
-          this.requestSync();
-        }, 400);
+        this.client?.subscribe([TOPIC_ACTION, TOPIC_NOTIF], { qos: 1 });
       });
 
       this.client.on('message', (topic, message) => {
@@ -134,12 +125,6 @@ class RealtimeSyncManager {
             this.notifListeners.forEach((listener) => {
               try { listener(parsed); } catch (e) {}
             });
-          } else if (topic === TOPIC_REQ) {
-            if (parsed.senderId !== this.clientId && parsed.type === 'REQUEST_SYNC') {
-              this.actionListeners.forEach((listener) => {
-                try { listener(parsed, parsed.senderId); } catch (e) {}
-              });
-            }
           }
         } catch (err) {}
       });
@@ -178,14 +163,7 @@ class RealtimeSyncManager {
   }
 
   public requestSync() {
-    if (!this.client || !this.isConnected) return;
-    try {
-      this.client.publish(
-        TOPIC_REQ, 
-        JSON.stringify({ type: 'REQUEST_SYNC', senderId: this.clientId, timestamp: Date.now() }), 
-        { qos: 1 }
-      );
-    } catch {}
+    // Firestore onSnapshot is the authoritative full-state source; no peer full-state broadcast needed
   }
 
   public subscribeAction(listener: ActionListener): () => void {
@@ -226,8 +204,8 @@ class RealtimeSyncManager {
     try {
       payload.senderId = this.clientId;
       const str = JSON.stringify(payload);
-      // Retain state with QoS 1 so any newly opened visitor tab gets the latest tournament state immediately
-      this.client.publish(TOPIC_SYNC, str, { retain: true, qos: 1 });
+      // Never retain full-state snapshots on the MQTT broker so deleted items can never resurrect
+      this.client.publish(TOPIC_SYNC, str, { retain: false, qos: 1 });
     } catch (err) {}
   }
 

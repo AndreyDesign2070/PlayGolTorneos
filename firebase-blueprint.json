@@ -1,35 +1,80 @@
 {
-  "collections": {
-    "teams": {
-      "id": "string",
-      "name": "string",
-      "primaryColor": "string",
-      "secondaryColor": "string",
-      "badgeSymbol": "string",
-      "logoUrl": "string"
+  "entities": {
+    "AppState": {
+      "title": "AppState",
+      "description": "Single authoritative cloud state snapshot for teams, tournaments, matches, notifications, revision counter, and deletion tombstones.",
+      "type": "object",
+      "properties": {
+        "teams": {
+          "type": "array",
+          "description": "Registered clubs"
+        },
+        "tournaments": {
+          "type": "array",
+          "description": "Configured tournaments including LIGA, GRUPOS, SISTEMA_SUIZO, ELIMINACION_DIRECTA, and FASE_FINAL"
+        },
+        "matches": {
+          "type": "array",
+          "description": "Scheduled and played matches and knockout brackets"
+        },
+        "notifications": {
+          "type": "array",
+          "description": "Recent cloud notifications capped at 30 entries"
+        },
+        "lastNotification": {
+          "type": "object",
+          "description": "Latest notification payload"
+        },
+        "updatedAt": {
+          "type": "number",
+          "description": "Timestamp of last state mutation"
+        },
+        "revision": {
+          "type": "number",
+          "description": "Monotonically increasing revision number for transactional concurrency protection"
+        },
+        "deletedTeamIds": {
+          "type": "array",
+          "description": "Tombstone IDs of deleted teams to prevent stale resurrection"
+        },
+        "deletedTournamentIds": {
+          "type": "array",
+          "description": "Tombstone IDs of deleted tournaments to prevent stale resurrection"
+        },
+        "deletedMatchIds": {
+          "type": "array",
+          "description": "Tombstone IDs of deleted matches to prevent stale resurrection"
+        },
+        "appliedOpIds": {
+          "type": "array",
+          "description": "Recent transactional operation IDs for idempotency"
+        },
+        "backupAt": {
+          "type": "number",
+          "description": "Timestamp when the backup snapshot was saved"
+        }
+      },
+      "required": ["teams", "tournaments", "matches", "notifications", "updatedAt"]
     },
-    "tournaments": {
-      "id": "string",
-      "name": "string",
-      "type": "string",
-      "numGroups": "number",
-      "numTeams": "number",
-      "faseFinalType": "string",
-      "logoUrl": "string",
-      "teams": "array"
+    "ConnectionProbe": {
+      "title": "ConnectionProbe",
+      "description": "Startup Firestore server connectivity check document.",
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  "firestore": {
+    "/app_state/{docId}": {
+      "schema": { "$ref": "#/entities/AppState" },
+      "description": "Stores 'main' authoritative tournament state and 'backup' automatic cloud recovery snapshot."
     },
-    "matches": {
-      "id": "string",
-      "tournamentId": "string",
-      "teamAId": "string",
-      "teamBId": "string",
-      "scoreA": "number",
-      "scoreB": "number",
-      "played": "boolean",
-      "round": "string",
-      "bracketSlot": "number",
-      "group": "string",
-      "overrideTeams": "boolean"
+    "/test/connection": {
+      "schema": { "$ref": "#/entities/ConnectionProbe" },
+      "description": "Read-only startup connection probe."
     }
   }
 }

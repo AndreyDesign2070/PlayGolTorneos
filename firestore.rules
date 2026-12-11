@@ -1,8 +1,94 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    // Global default deny catch-all
     match /{document=**} {
-      allow read, write: if true;
+      allow read, write: if false;
+    }
+
+    // Startup connection probe
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidAppState(data) {
+      return data.keys().hasAll(['teams', 'tournaments', 'matches', 'notifications', 'updatedAt'])
+        && data.keys().hasOnly([
+          'teams',
+          'tournaments',
+          'matches',
+          'notifications',
+          'lastNotification',
+          'updatedAt',
+          'revision',
+          'deletedTeamIds',
+          'deletedTournamentIds',
+          'deletedMatchIds',
+          'appliedOpIds',
+          'backupAt'
+        ])
+        && data.teams is list && data.teams.size() <= 200
+        && data.tournaments is list && data.tournaments.size() <= 100
+        && data.matches is list && data.matches.size() <= 2000
+        && data.notifications is list && data.notifications.size() <= 50
+        && (data.updatedAt is int || data.updatedAt is float)
+        && (!('revision' in data) || (data.revision is int && data.revision >= 0))
+        && (!('deletedTeamIds' in data) || (data.deletedTeamIds is list && data.deletedTeamIds.size() <= 500))
+        && (!('deletedTournamentIds' in data) || (data.deletedTournamentIds is list && data.deletedTournamentIds.size() <= 500))
+        && (!('deletedMatchIds' in data) || (data.deletedMatchIds is list && data.deletedMatchIds.size() <= 1500))
+        && (!('appliedOpIds' in data) || (data.appliedOpIds is list && data.appliedOpIds.size() <= 200))
+        && (!('backupAt' in data) || (data.backupAt is int || data.backupAt is float));
+    }
+
+    // Master state & automatic cloud backup documents (cannot be deleted)
+    match /app_state/{docId} {
+      allow get: if docId in ['main', 'backup'];
+      allow list: if false;
+      allow delete: if false;
+
+      allow create: if docId in ['main', 'backup'] && isValidAppState(incoming());
+
+      allow update: if docId in ['main', 'backup']
+        && isValidAppState(incoming())
+        && (
+          docId == 'backup'
+          || !('revision' in existing())
+          || (
+            ('revision' in incoming())
+            && incoming().revision >= existing().revision
+          )
+        );
+    }
+
+    // Legacy collections: cleanup-only deletes/reads, block new stale writes
+    match /teams/{docId} {
+      allow read, delete: if true;
+      allow create, update: if false;
+    }
+    match /tournaments/{docId} {
+      allow read, delete: if true;
+      allow create, update: if false;
+    }
+    match /matches/{docId} {
+      allow read, delete: if true;
+      allow create, update: if false;
+    }
+    match /notifications/{docId} {
+      allow read, delete: if true;
+      allow create, update: if false;
+    }
+    match /metadata/{docId} {
+      allow read, delete: if true;
+      allow create, update: if false;
     }
   }
 }
